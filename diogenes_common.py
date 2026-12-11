@@ -1108,19 +1108,19 @@ def exclude_folder(pattern: str) -> str | None:
     return os.path.abspath(cleaned.rstrip("\\/"))
 
 
-def check_exclude_patterns(patterns: list[str] | None, root_abs: str) -> None:
-    """Stop before planning if an --exclude pattern can't be what was meant."""
+def check_exclude_patterns(patterns: list[str] | None, root_abs: str, option: str = "--exclude") -> None:
+    """Stop before planning if a pattern of `option` (--exclude, ...) can't be what was meant."""
     for pattern in patterns or []:
         if '"' in pattern:
             raise SystemExit(
-                f"ERROR: --exclude {pattern!r} contains a quote. In PowerShell, a path ending in a "
+                f"ERROR: {option} {pattern!r} contains a quote. In PowerShell, a path ending in a "
                 'backslash followed by a quote ("R:\\folder\\") passes the quote on: write the folder '
                 'without the trailing backslash ("R:\\folder"), or in single quotes. No plan was written.'
             )
         folder = exclude_folder(pattern)
         if folder is not None and relative_to_root(folder, root_abs) is None:
             raise SystemExit(
-                f"ERROR: --exclude {pattern!r} is a folder that isn't under --root '{root_abs}'. "
+                f"ERROR: {option} {pattern!r} is a folder that isn't under --root '{root_abs}'. "
                 "Write it as the listing does (same drive letter or \\\\server\\share spelling). "
                 "No plan was written."
             )
@@ -1156,15 +1156,15 @@ def build_exclude_matcher(patterns: list[str]) -> Callable[[str], str | None]:
     return _match
 
 
-def report_excludes(patterns: list[str] | None, counts: Counter, unit: str, hint: str = "") -> None:
-    """Per --exclude pattern, how many files it excluded; a warning for those that excluded none."""
+def report_excludes(patterns: list[str] | None, counts: Counter, unit: str, hint: str = "", option: str = "--exclude") -> None:
+    """Per pattern of `option` (--exclude, ...), how many files it matched; a warning for those that matched none."""
     for pattern in patterns or []:
         n = counts.get(pattern, 0)
         kind = "folder" if exclude_folder(pattern) is not None else "pattern"
-        print(f"  --exclude {pattern!r} ({kind}): {n} {unit}")
+        print(f"  {option} {pattern!r} ({kind}): {n} {unit}")
         if n == 0:
             print(
-                f"  WARNING: --exclude {pattern!r} matched nothing.{hint} Check its spelling: a folder must be "
+                f"  WARNING: {option} {pattern!r} matched nothing.{hint} Check its spelling: a folder must be "
                 "written as in the listing (same drive letter or \\\\server\\share); a wildcard pattern must "
                 "match the whole path (e.g. '*\\Old Data\\*')."
             )

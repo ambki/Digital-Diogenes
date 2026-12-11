@@ -750,8 +750,8 @@ quarantine_duplicates_V2.py remaining → raw listing of what stays after deleti
 
 For a group `R:\A\scan.tif` (oldest), `R:\B\scan.tif`, `R:\C\x\scan.tif`:
 
-- `R:\A\scan.tif` stays. It is the **keeper** (`oldest_path` in the
-  summary CSV).
+- `R:\A\scan.tif` stays. It is the **keeper**: the oldest copy by default,
+  see *Choosing the keeper* below.
 - `R:\B\scan.tif` → `R:\duplicates\B\scan.tif`
 - `R:\C\x\scan.tif` → `R:\duplicates\C\x\scan.tif`
 - In each of the duplicate locations a `R:\B\original_file_location.txt` and/or `R:\C\x\original_file_location.txt` files are created, pointing to the location of the oldest file. For example:
@@ -765,6 +765,72 @@ with the same name from different folders never collide, and every file's
 origin can be read from its path. There is **one note per source folder**,
 appended to, with one line per file moved out of it. A folder whose files
 were all moved keeps only its note. That is intended.
+
+### Choosing the keeper
+
+`plan --keeper` decides which copy of each group stays in place:
+
+| `--keeper` | The copy that stays |
+|---|---|
+| `oldest` (default) | The oldest copy. On an mtime tie, the alphabetically first path. |
+| `folder` | As `oldest`, except in **identical folders**: one of them keeps all its files, so their contents are never split. |
+
+**Identical folders** hold exactly the same files: the same number of files
+with the same hashes (names don't matter) and nothing else. Each folder is
+compared on the files directly in it; a subfolder is compared on its own.
+`desktop.ini`, `thumbs.db` and the scripts' notes don't count. Because the
+duplicates CSV only lists duplicated files, `plan` lists each candidate
+folder on the volume once, to make sure it has no other files. A folder with
+an extra file, or one that can't be listed, isn't identical and follows the
+`oldest` rule.
+
+Of a set of identical folders, the one that keeps the files is the one with
+the most **outright oldest** copies within the set; on a tie, the
+alphabetically first folder path. Example: `A` and `B` hold the same three
+files; `x` is older in `B`, `y` and `z` in `A`. With `oldest`, `x` stays in
+`B` and `y`, `z` in `A`: the folder is split. With `folder`, `A` (two oldest
+copies against one) keeps all three, and `B`'s copies move.
+
+Files outside identical folders (partial overlaps, folders with extra files,
+copies within one folder) follow the `oldest` rule. If one file is in two
+different sets of identical folders, only one copy can stay; the plan
+summary counts those.
+
+**`--prefer-remove FOLDER|PATTERN ...`** names folders whose copies always
+move. In each group, if at least one copy is outside them, the keeper is
+chosen among the outside copies only (by `--keeper`), and every copy inside
+them moves, even the oldest. If all copies are inside, one still has to
+stay, so `--keeper` chooses among them. With `--prefer-remove "R:\F2"
+"R:\F4"`:
+
+| Copies in | Stays | Moves |
+|---|---|---|
+| F1, F2 | F1 | F2 |
+| F3, F4 | F3 | F4 |
+| F1, F3, F4 | the older of F1 and F3 | the other one, and F4 |
+| F2, F4 | by `--keeper` | the other one |
+
+It overrides `--keeper folder` too: of a set of identical folders, one
+outside the `--prefer-remove` folders keeps the files. If all of them are
+inside but the file also has a copy elsewhere, that copy stays. Folders and
+wildcards work as in `--exclude` (a folder means everything below it, a
+folder must be under `--root`). A wildcard is matched against the **full
+path**, so keep it specific: `'*\Temp*'` also matches every file under a
+parent folder whose name starts with `Temp`. The plan summary counts the
+copies each pattern matched and warns about one that matched nothing; if
+`--exclude` and `--prefer-remove` both match a copy, `--exclude` wins and it
+stays.
+
+`--mtime-precision` sets how precisely copies are compared by age: mtimes
+are cut to the `second` (default) or `minute` before comparing, so copies
+within the same second or minute count as equally old and the next rule
+decides. `full` uses every stored digit. `minute` also treats copies that a
+copy tool stored 1–2 s apart (2-second rounding) as equally old.
+
+Each keeper row's `detail` column says why it was chosen: `oldest copy`,
+`oldest copy (same mtime … alphabetically first)`, or `identical folders:
+kept with the rest of this folder`. The rule used is recorded in the plan's
+settings file.
 
 ### Requirements
 
@@ -791,7 +857,7 @@ where the workbook would be:
 | File written by duplicates_check_V2.py | Contents | Used by quarantine_duplicates_V2.py as |
 |---|---|---|
 | `duplicates_report_folder_duplicates.csv` | one row per duplicated file: `path, filename, size_bytes, mtime, md5` | `plan --duplicates-csv` |
-| `duplicates_report_folder_summary.csv` | one row per md5 group, incl. `oldest_path` (the keeper) | `plan --summary-csv` |
+| `duplicates_report_folder_summary.csv` | one row per md5 group, incl. `oldest_path` | not needed any more: `plan` chooses the keeper itself (`--keeper`). `--summary-csv` is still accepted and ignored |
 | `duplicates_report_raw.csv` | every file scanned: `filename, path, mtime, md5, size_gb` | `remaining --raw-csv` (found automatically next to `--duplicates-csv`; pass it only if you moved it) |
 | `duplicates_report_skipped_folders.csv` | folders that couldn't be scanned | not an input. Check it yourself: files in those folders were never checked for duplicates |
 
@@ -805,10 +871,10 @@ The other options are not files from the analysis:
 
 Rules:
 
-- **All inputs from the same run.** The duplicates and summary CSVs are
-  cross-checked. If they come from different runs, the affected groups are
-  skipped (`NO_KEEPER_IN_SUMMARY`, `KEEPER_NOT_IN_LIST`). Any path outside
-  `--root` stops the plan.
+- **All inputs from the same run.** The keepers are chosen from the
+  duplicates CSV itself, so there's nothing to cross-check any more. The raw
+  CSV used later by `remaining` must still come from the same run. Any path
+  outside `--root` stops the plan.
 - **Leave the input CSVs where they are** until you've finished with this
   plan. `execute` re-reads them (through the settings file) to check that
   the plan wasn't changed beyond `MOVE`↔`SKIP`.
@@ -831,7 +897,6 @@ Full example with the files above:
 ```powershell
 python quarantine_duplicates_V2.py plan `
     --duplicates-csv "C:\reports\duplicates_analysis\duplicates_report_folder_duplicates.csv" `
-    --summary-csv    "C:\reports\duplicates_analysis\duplicates_report_folder_summary.csv" `
     --root   "R:\" `
     --output "C:\reports\quarantine"
 
@@ -858,7 +923,6 @@ step refuses such groups anyway (`IN_DUPLICATES_FOLDER`).
 ```powershell
 python quarantine_duplicates_V2.py plan `
     --duplicates-csv "C:\reports\scan_folder_duplicates.csv" `
-    --summary-csv    "C:\reports\scan_folder_summary.csv" `
     --root   "R:\" `
     --output "C:\reports\quarantine"
 ```
@@ -1087,7 +1151,8 @@ network round trip costs roughly 5–50 ms on a share.
 
 | Command | Bar | What it does | Touches the volume |
 |---|---|---|---|
-| `plan` | Reading keepers from summary | Reads `md5` + `oldest_path` from the summary CSV (one entry per group). | No |
+| `plan` | Choosing keepers | Reads the duplicates CSV once and picks each group's keeper (`--keeper`, `--mtime-precision`). | No |
+| `plan` | Reading candidate identical folders, Counting files in candidate folders | Only with `--keeper folder`: reads the files of folders that may be identical, then lists each of those folders once to make sure it holds nothing else. | Counting: **yes**, one folder listing per candidate folder |
 | `plan` | **Building plan + pre-flight checks** | Per block of 20,000 rows: normalizes each path, checks it's under `--root`, works out its destination, keeper, role and filters (empty, `--min-size`, exclude patterns), then runs the **pre-flight checks** and appends the block to the plan. Pre-flight is one "stat" (an existence + size + modified-time query, no content read) per path involved in a move: every keeper (once per group), every duplicate to move, and every destination (skipped while `duplicates\` doesn't exist yet). Confirms keepers and duplicates still match the scan and that destinations are free; failures become `SKIP` with a reason. With `--no-preflight` the bar is just "Building plan". | Pre-flight: **yes**, about one round trip per keeper + 1–2 per file to move. By far the longest part of `plan` (see below). The rest: no. |
 | `execute` | Validating plan | Checks every plan row's `check` fingerprint and `role` (only `MOVE`↔`SKIP` edits allowed). | No |
 | `execute` | **Moving duplicates** | Per file, on `--workers` threads: stat original + destination, keeper check (once per group), create the destination folder, rename, append the note line, append the journal line. | **Yes**: a few round trips per file. Time depends on file count, not size. |
@@ -1147,7 +1212,7 @@ cleanly: moves already in progress finish, and the results so far are kept.
 | `DUPLICATE_MISSING` / `DUPLICATE_CHANGED` / `DUPLICATE_UNREADABLE` | same check for the file to move |
 | `DESTINATION_EXISTS` | something is already at the destination path |
 | `IN_DUPLICATES_FOLDER` | a file of the group is already inside `duplicates` |
-| `NO_KEEPER_IN_SUMMARY` / `KEEPER_NOT_IN_LIST` / `NOT_A_DUPLICATE_GROUP` | duplicates and summary CSVs don't agree (e.g. from different runs) |
+| `NOT_A_DUPLICATE_GROUP` | a group with only one file in the duplicates CSV (e.g. edited by hand). `NO_KEEPER_IN_SUMMARY` / `KEEPER_NOT_IN_LIST` only appear in plans made before the keeper was chosen by `plan` itself |
 
 Keeper and duplicate checks run at `plan` time (so the review shows them,
 unless `--no-preflight`) and **again** right before each move, so a plan
@@ -1160,7 +1225,10 @@ round it.
 | Subcommand | Argument | Description |
 |---|---|---|
 | `plan` | `--duplicates-csv` | `<stem>_folder_duplicates.csv` from `duplicates_check_V2.py --folder`. Required. |
-| | `--summary-csv` | `<stem>_folder_summary.csv` from the same run. Required. |
+| | `--keeper` | Which copy of each group stays: `oldest` or `folder`, see *Choosing the keeper*. Default: `oldest`. |
+| | `--mtime-precision` | How precisely copies are compared by age: `full`, `second` or `minute`, see *Choosing the keeper*. Default: `second`. |
+| | `--prefer-remove` | Folders or wildcard patterns (as in `--exclude`) whose copies always move when a copy outside them exists. Overrides `--keeper`. See *Choosing the keeper*. |
+| | `--summary-csv` | No longer needed; accepted and ignored. |
 | | `--root` | The scanned folder (`--folder` of duplicates_check_V2.py). `duplicates` is created directly under it. Required. |
 | | `--output` | Folder for the plan and, later, all reports. Can't be inside `<root>\duplicates`. Required. |
 | | `--min-size` | Skip duplicates smaller than this: `500KB`, `1MB`, `2GB`, or bytes. Default: 0 (only empty files skipped). |
@@ -1202,9 +1270,11 @@ aren't re-litigated.
 
 - **Move, don't delete.** A quarantine folder makes every mistake reversible
   until you delete it yourself.
-- **Keeper = oldest copy**, taken from `oldest_path` in duplicates_check_V2.py's
-  summary. Ties (equal mtime) go to the first path alphabetically, as in
-  duplicates_check_V2.py.
+- **Keeper = oldest copy** by default; ties (equal mtime, to
+  `--mtime-precision`) go to the first path alphabetically, as in
+  duplicates_check_V2.py's `oldest_path`. `plan` chooses it from the
+  duplicates CSV itself, so `--keeper folder` can keep identical folders
+  whole.
 - **Mirrored folder structure** in `duplicates`: no name collisions, the
   origin is readable from the path, and undo is trivial.
 - **One appended `original_file_location.txt` per source folder**, one line

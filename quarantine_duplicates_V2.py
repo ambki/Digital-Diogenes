@@ -3,11 +3,13 @@ from __future__ import annotations
 import argparse
 import csv
 import gc
+import hashlib
 import json
+import math
 import os
 import re
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from itertools import chain
@@ -32,6 +34,7 @@ from diogenes_common import (
     _fmt_mtime,
     _is_under,
     _key,
+    _list_directory_with_timeout,
     _note_lock,
     _now,
     _print_counts,
@@ -76,6 +79,25 @@ NOTE_HEADER = (
     "Each line: the moved file, where it is now, and the identical copy that was kept.\n"
 )
 DEFAULT_EXCLUDES = ["desktop.ini", "thumbs.db", "*\\.git\\*", NOTE_FILENAME]
+
+# Which copy of a duplicate group stays in place (plan --keeper):
+#   oldest - the oldest copy; on an mtime tie, the alphabetically first path.
+#   folder - as oldest, except in identical folders (folders holding exactly
+#            the same files: same number, same hashes, nothing else). There
+#            one folder keeps all its files and the other folders' copies
+#            move, so a folder's contents are never split between copies.
+KEEPER_RULES = ["oldest", "folder"]
+# plan --mtime-precision: mtimes are cut to this many seconds before copies
+# are compared by age (None: every stored digit), so copies within the same
+# second/minute count as equally old.
+MTIME_PRECISIONS = {"full": None, "second": 1.0, "minute": 60.0}
+# Files that aren't part of a folder's contents when comparing folders:
+# system files, and the notes this script and archive_old_files_V2.py
+# write (names lowercased).
+FOLDER_IGNORED_NAMES = {
+    "desktop.ini", "thumbs.db", NOTE_FILENAME.lower(),
+    "archived_files_location.txt", "_archived_to_tape.csv",
+}
 
 # Memory: every command streams its CSVs in blocks of CHUNK_ROWS rows (set
 # in diogenes_common.py) rather than loading them whole. At ~6 million
@@ -245,16 +267,6 @@ def moved_now(prefix: Path) -> KeySet:
 # Inputs: duplicates_check_V2.py's folder-mode CSVs
 # --------------------------------------------------------------------------
 
-def load_keepers(summary_csv: str | Path) -> dict[str, str]:
-    """md5 -> keeper (oldest_path) from `<stem>_folder_summary.csv`. One entry per group."""
-    keepers: dict[str, str] = {}
-    with tqdm(total=count_rows(summary_csv), desc="Reading keepers from summary", unit="group") as progress:
-        for chunk in iter_csv(summary_csv, ["md5", "oldest_path"]):
-            keepers.update(zip(chunk["md5"], (os.path.abspath(p) for p in chunk["oldest_path"])))
-            progress.update(len(chunk))
-    return keepers
-
-
 def iter_groups(duplicates_csv: str | Path) -> Iterator[pd.DataFrame]:
     """
     Blocks of `<stem>_folder_duplicates.csv` that always contain whole md5
@@ -287,6 +299,229 @@ def iter_groups(duplicates_csv: str | Path) -> Iterator[pd.DataFrame]:
             yield _checked(chunk[~tail].reset_index(drop=True))
     if carry is not None and len(carry):
         yield _checked(carry.reset_index(drop=True))
+
+
+# --------------------------------------------------------------------------
+# Keepers: which copy of each group stays in place (plan --keeper)
+# --------------------------------------------------------------------------
+
+_HASH_MASK = (1 << 64) - 1
+
+
+def _age(mtime: str, step: float | None) -> float:
+    """Comparable age of a copy: its mtime cut to `step` seconds. Unknown mtimes sort last."""
+    try:
+        value = float(mtime)
+    except ValueError:
+        return math.inf
+    if value != value:
+        return math.inf
+    return value if step is None else math.floor(value / step)
+
+
+def _md5_token(md5: str) -> int:
+    return int.from_bytes(hashlib.blake2b(md5.encode("utf-8"), digest_size=8).digest(), "little")
+
+
+def _content_file(full_path: str, duplicates_prefix: str) -> bool:
+    """Whether a listed file counts as part of its folder's contents for --keeper folder."""
+    return (
+        os.path.basename(full_path).lower() not in FOLDER_IGNORED_NAMES
+        and not os.path.normcase(full_path).startswith(duplicates_prefix)
+    )
+
+
+class Keepers:
+    """The chosen keeper per group (md5 -> path), why it was chosen, and statistics."""
+
+    def __init__(self) -> None:
+        self.path: dict[str, str] = {}
+        self.detail: dict[str, str] = {}
+        self.stats: Counter = Counter()
+        # --prefer-remove: the first pattern each path matches (or None),
+        # and per pattern how many listed copies it matched.
+        self.removable: Callable[[str], str | None] = lambda path: None
+        self.remove_matched: Counter = Counter()
+
+
+def choose_keepers(args: argparse.Namespace, duplicates_dir: str) -> Keepers:
+    """
+    Pick the copy of every group that stays in place, from the duplicates
+    CSV itself (its path/mtime/md5 columns), so the choice no longer depends
+    on duplicates_check_V2.py's summary.
+
+    Every group first gets the oldest copy (mtime cut to --mtime-precision;
+    on a tie the alphabetically first path, as duplicates_check_V2.py's
+    `oldest_path` does). With --keeper folder, identical folders then
+    override that for their files (see apply_folder_rule).
+
+    --prefer-remove overrides both: if a group has copies outside the
+    --prefer-remove folders, the keeper is chosen among those only, so every
+    copy inside them moves. If all copies are inside, the rules above choose
+    among all of them, since one copy has to stay.
+    """
+    step = MTIME_PRECISIONS[args.mtime_precision]
+    tie_note = "same mtime" if step is None else f"same mtime to the {args.mtime_precision}"
+    folder_rule = args.keeper == "folder"
+    duplicates_prefix = os.path.normcase(duplicates_dir) + os.sep
+    keepers = Keepers()
+    if args.prefer_remove:
+        keepers.removable = build_exclude_matcher(args.prefer_remove)
+    # --keeper folder: per folder (by path fingerprint), the number of
+    # listed content files and an order-independent fingerprint of their
+    # hashes. Folders with the same pair are candidates for being identical.
+    folder_count: dict[int, int] = {}
+    folder_digest: dict[int, int] = {}
+
+    with tqdm(total=count_rows(args.duplicates_csv), desc="Choosing keepers", unit="file") as progress:
+        for block in iter_groups(args.duplicates_csv):
+            paths = block["path"].tolist()
+            md5s = block["md5"].tolist()
+            ages = [_age(m, step) for m in block["mtime"]]
+            matched = [keepers.removable(os.path.abspath(p)) for p in paths] if args.prefer_remove else None
+            if matched:
+                keepers.remove_matched.update(m for m in matched if m)
+            start, n = 0, len(paths)
+            while start < n:
+                end = start + 1
+                while end < n and md5s[end] == md5s[start]:
+                    end += 1
+                pool = range(start, end)
+                restricted = False
+                if matched:
+                    outside = [i for i in pool if matched[i] is None]
+                    if 0 < len(outside) < end - start:
+                        pool, restricted = outside, True
+                        keepers.stats["groups_prefer_remove"] += 1
+                best = min(pool, key=lambda i: (ages[i], paths[i]))
+                tied = sum(1 for i in pool if ages[i] == ages[best])
+                keepers.path[md5s[start]] = os.path.abspath(paths[best])
+                where = " outside the --prefer-remove folders" if restricted else ""
+                keepers.detail[md5s[start]] = (
+                    f"oldest copy{where}" if tied == 1
+                    else f"oldest copy{where} ({tie_note} as {tied - 1} other(s); alphabetically first)"
+                )
+                start = end
+            if folder_rule:
+                for path, md5 in zip(paths, md5s):
+                    full = os.path.abspath(path)
+                    if not _content_file(full, duplicates_prefix):
+                        continue
+                    key = path_hash(os.path.dirname(full))
+                    folder_count[key] = folder_count.get(key, 0) + 1
+                    folder_digest[key] = (folder_digest.get(key, 0) + _md5_token(md5)) & _HASH_MASK
+            progress.update(len(block))
+
+    if folder_rule:
+        apply_folder_rule(args, keepers, folder_count, folder_digest, step, duplicates_prefix)
+    return keepers
+
+
+def apply_folder_rule(
+    args: argparse.Namespace, keepers: Keepers, folder_count: dict[int, int],
+    folder_digest: dict[int, int], step: float | None, duplicates_prefix: str,
+) -> None:
+    """
+    --keeper folder: find the identical folders and make one of each set
+    keep all its files.
+
+    Folders are compared on the files directly in them (each subfolder is
+    compared on its own). Two folders are identical when they hold the same
+    number of files with the same hashes and nothing else: the listing only
+    holds duplicated files, so each candidate folder is listed on disk to
+    make sure it has no other files (system files and notes don't count). A
+    folder that can't be listed is left to the oldest rule.
+
+    The folder that keeps the files is the one holding the most outright
+    oldest copies within its set (cut to --mtime-precision); on a tie, the
+    alphabetically first folder path. If a file is in two different sets
+    of identical folders, only one copy can stay: the oldest of the copies
+    in those sets' keeping folders (then alphabetical).
+    """
+    by_signature: dict[tuple[int, int], list[int]] = {}
+    for key, count in folder_count.items():
+        by_signature.setdefault((count, folder_digest[key]), []).append(key)
+    candidates = {key for keys in by_signature.values() if len(keys) > 1 for key in keys}
+    del by_signature
+    if not candidates:
+        return
+
+    # The candidates' files: folder fingerprint -> [folder path, [(md5, age, path), ...]].
+    folders: dict[int, list] = {}
+    with tqdm(total=count_rows(args.duplicates_csv), desc="Reading candidate identical folders", unit="file") as progress:
+        for chunk in iter_csv(args.duplicates_csv, ["path", "mtime", "md5"]):
+            for path, mtime, md5 in zip(chunk["path"], chunk["mtime"], chunk["md5"]):
+                full = os.path.abspath(path)
+                if not _content_file(full, duplicates_prefix):
+                    continue
+                folder = os.path.dirname(full)
+                key = path_hash(folder)
+                if key in candidates:
+                    folders.setdefault(key, [folder, []])[1].append((md5, _age(mtime, step), full))
+            progress.update(len(chunk))
+
+    def _files_on_disk(folder: str) -> int | None:
+        _, filenames, error = _list_directory_with_timeout(folder, args.io_timeout)
+        if error is not None:
+            return None
+        return sum(1 for name in filenames if name.lower() not in FOLDER_IGNORED_NAMES)
+
+    keys = list(folders)
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        on_disk = list(tqdm(
+            _bounded_map(executor, lambda k: _files_on_disk(folders[k][0]), keys, args.workers * 64),
+            total=len(keys), desc="Counting files in candidate folders", unit="folder",
+        ))
+    sets: dict[tuple, list[int]] = {}
+    for key, count in zip(keys, on_disk):
+        files = folders[key][1]
+        if count is None:
+            keepers.stats["folders_unreadable"] += 1
+        elif count != len(files):
+            keepers.stats["folders_with_other_files"] += 1
+        else:
+            sets.setdefault(tuple(sorted(md5 for md5, _, _ in files)), []).append(key)
+
+    def _all_removable(key: int) -> bool:
+        return all(keepers.removable(path) for _, _, path in folders[key][1])
+
+    # md5 -> copies in the keeping folders: (age, path, set number, folders in that set).
+    kept_copies: dict[str, list[tuple]] = {}
+    for number, members in enumerate(m for m in sets.values() if len(m) > 1):
+        oldest: dict[str, list[tuple[float, int]]] = {}
+        for key in members:
+            per_md5: dict[str, float] = {}
+            for md5, age, _ in folders[key][1]:
+                if age < per_md5.get(md5, math.inf):
+                    per_md5[md5] = age
+            for md5, age in per_md5.items():
+                oldest.setdefault(md5, []).append((age, key))
+        wins: Counter = Counter()
+        for copies in oldest.values():
+            copies.sort()
+            if len(copies) == 1 or copies[0][0] < copies[1][0]:
+                wins[copies[0][1]] += 1
+        # --prefer-remove first: a folder whose files all match it keeps
+        # the files only if every folder of the set does.
+        winner = min(members, key=lambda k: (_all_removable(k), -wins[k], folders[k][0]))
+        keepers.stats["identical_sets"] += 1
+        keepers.stats["identical_folders"] += len(members)
+        for md5, age, path in folders[winner][1]:
+            kept_copies.setdefault(md5, []).append((age, path, number, len(members)))
+
+    for md5, copies in kept_copies.items():
+        age, path, _, set_size = min(copies, key=lambda c: (keepers.removable(c[1]) is not None, c[0], c[1]))
+        if len({c[2] for c in copies}) > 1:
+            keepers.stats["files_in_several_sets"] += 1
+        if keepers.removable(path) and not keepers.removable(keepers.path[md5]):
+            # Every identical folder of this file is in a --prefer-remove
+            # folder, but the group has a copy outside them, which wins.
+            keepers.stats["folder_rule_overridden"] += 1
+            continue
+        if os.path.normcase(keepers.path[md5]) != os.path.normcase(path):
+            keepers.stats["keepers_changed"] += 1
+        keepers.path[md5] = path
+        keepers.detail[md5] = f"identical folders: kept with the rest of this folder ({set_size} identical folders)"
 
 
 # --------------------------------------------------------------------------
@@ -355,14 +590,15 @@ def parse_size(text: str) -> int:
 
 
 class PlanContext:
-    def __init__(self, args: argparse.Namespace, root_abs: str, keepers: dict[str, str]) -> None:
+    def __init__(self, args: argparse.Namespace, root_abs: str, keepers: Keepers) -> None:
         self.root_abs = root_abs
         self.duplicates_dir = os.path.join(root_abs, DUPLICATES_FOLDER_NAME)
         self.duplicates_prefix = os.path.normcase(self.duplicates_dir) + os.sep
         # No duplicates folder yet means no destination can exist, which
         # saves one check per file in pre-flight.
         self.duplicates_dir_exists = os.path.isdir(to_long_path(self.duplicates_dir))
-        self.keepers = keepers
+        self.keepers = keepers.path
+        self.keeper_detail = keepers.detail
         check_exclude_patterns(args.exclude, root_abs)
         self.matcher = build_exclude_matcher(DEFAULT_EXCLUDES + (args.exclude or []))
         self.min_size = args.min_size
@@ -428,9 +664,10 @@ def build_block(block: pd.DataFrame, ctx: PlanContext) -> pd.DataFrame:
     reason = np.full(n, "", dtype=object)
     detail = np.full(n, "", dtype=object)
     sizes = df["size"].to_numpy()
+    md5s = df["md5"].to_numpy()
     for i in range(n):
         if role[i] == "keeper":
-            action[i], reason[i] = "KEEP", "keeper"
+            action[i], reason[i], detail[i] = "KEEP", "keeper", ctx.keeper_detail.get(md5s[i], "")
         elif role[i] == "blocked":
             action[i], reason[i] = "SKIP", problem[i]
         elif sizes[i] == 0:
@@ -504,7 +741,15 @@ def cmd_plan(args: argparse.Namespace) -> None:
     duplicates_dir = os.path.join(root_abs, DUPLICATES_FOLDER_NAME)
     check_output_folder(args.output, duplicates_dir, OUTPUT_INSIDE_WHY)
 
-    ctx = PlanContext(args, root_abs, load_keepers(args.summary_csv))
+    if args.summary_csv:
+        print("Note: --summary-csv is no longer needed and is ignored; keepers are chosen with --keeper.")
+    check_exclude_patterns(args.prefer_remove, root_abs, "--prefer-remove")
+    print(
+        f"Keeper rule: --keeper {args.keeper}, --mtime-precision {args.mtime_precision}"
+        + (", --prefer-remove " + " ".join(f"'{p}'" for p in args.prefer_remove) if args.prefer_remove else "")
+    )
+    keepers = choose_keepers(args, duplicates_dir)
+    ctx = PlanContext(args, root_abs, keepers)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     plan_path = Path(args.output) / f"move_plan_{stamp}.csv"
     partial_path = plan_path.with_name(plan_path.name + ".partial")
@@ -552,7 +797,11 @@ def cmd_plan(args: argparse.Namespace) -> None:
         "root": root_abs,
         "duplicates_dir": duplicates_dir,
         "duplicates_csv": os.path.abspath(args.duplicates_csv),
-        "summary_csv": os.path.abspath(args.summary_csv),
+        "summary_csv": os.path.abspath(args.summary_csv) if args.summary_csv else None,
+        "keeper": args.keeper,
+        "mtime_precision": args.mtime_precision,
+        "prefer_remove": args.prefer_remove or [],
+        "keeper_stats": dict(keepers.stats),
         "min_size_bytes": args.min_size,
         "exclude_patterns": DEFAULT_EXCLUDES + (args.exclude or []),
         "mtime_tolerance_seconds": MTIME_TOLERANCE_SECONDS,
@@ -569,6 +818,33 @@ def cmd_plan(args: argparse.Namespace) -> None:
     )
     if skipped:
         print("Skipped: " + " | ".join(f"{reason} {count}" for reason, count in skipped.most_common()))
+    if args.keeper == "folder":
+        s = keepers.stats
+        print(
+            f"Identical folders: {s['identical_sets']} set(s) of {s['identical_folders']} folder(s); "
+            f"keeper changed from the oldest copy for {s['keepers_changed']} group(s)."
+        )
+        if s["folders_with_other_files"] or s["folders_unreadable"]:
+            print(
+                f"  Not identical after listing them: {s['folders_with_other_files']} folder(s) also hold other "
+                f"files; {s['folders_unreadable']} folder(s) couldn't be listed (oldest rule used)."
+            )
+        if s["files_in_several_sets"]:
+            print(
+                f"  {s['files_in_several_sets']} file(s) are in more than one set of identical folders; only one "
+                "copy can stay, so those sets aren't kept whole for these files (see the keepers' detail)."
+            )
+        if s["folder_rule_overridden"]:
+            print(
+                f"  {s['folder_rule_overridden']} file(s) of identical folders that are all in --prefer-remove "
+                "folders stay elsewhere instead (a copy outside those folders exists)."
+            )
+    if args.prefer_remove:
+        print(
+            f"--prefer-remove: the keeper was chosen outside these folders in {keepers.stats['groups_prefer_remove']} "
+            "group(s). Copies listed per pattern:"
+        )
+        report_excludes(args.prefer_remove, keepers.remove_matched, "listed copy/copies", option="--prefer-remove")
     if args.exclude:
         print("Excluded duplicates per --exclude:")
         report_excludes(args.exclude, excluded, "duplicate(s) excluded",
@@ -1157,8 +1433,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Move duplicate files (from duplicates_check_V2.py --folder) into a "
-            f"'{DUPLICATES_FOLDER_NAME}' folder under the same root, keeping the "
-            "oldest copy in place, then verify the move by md5."
+            f"'{DUPLICATES_FOLDER_NAME}' folder under the same root, keeping one "
+            "copy in place (the oldest, or see plan --keeper), then verify the move by md5."
         )
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1175,7 +1451,37 @@ def parse_args() -> argparse.Namespace:
 
     plan = sub.add_parser("plan", help="Dry run: build and write the move plan. Moves nothing.")
     plan.add_argument("--duplicates-csv", required=True, help="The <stem>_folder_duplicates.csv from duplicates_check_V2.py --folder.")
-    plan.add_argument("--summary-csv", required=True, help="The <stem>_folder_summary.csv from the same run.")
+    plan.add_argument(
+        "--summary-csv",
+        help="No longer needed (ignored): the copy to keep is now chosen from --duplicates-csv, see --keeper.",
+    )
+    plan.add_argument(
+        "--keeper", choices=KEEPER_RULES, default="oldest",
+        help=(
+            "Which copy of each group stays in place. oldest: the oldest copy (on an mtime tie, the "
+            "alphabetically first path). folder: as oldest, but in identical folders (folders holding "
+            "exactly the same files - same number, same hashes, nothing else; each subfolder compared "
+            "on its own) one folder keeps all its files: the one with the most oldest copies, then "
+            "the alphabetically first. Default: oldest."
+        ),
+    )
+    plan.add_argument(
+        "--prefer-remove", nargs="+", metavar="PATTERN",
+        help=(
+            "Folders (or wildcard patterns, as in --exclude) whose copies always move: if a group has a copy "
+            "outside them, the keeper is chosen there (by --keeper) and every copy inside them moves. If all "
+            "copies are inside, --keeper chooses among them. Overrides --keeper; --exclude still wins for a "
+            "copy matching both."
+        ),
+    )
+    plan.add_argument(
+        "--mtime-precision", choices=list(MTIME_PRECISIONS), default="second",
+        help=(
+            "How precisely copies are compared by age: mtimes are cut to the second or minute first, "
+            "so copies within the same second/minute count as equally old. full: every stored digit. "
+            "Default: second."
+        ),
+    )
     plan.add_argument("--root", required=True, help="The folder that was scanned (the --folder of duplicates_check_V2.py).")
     plan.add_argument("--output", required=True, help="Folder to write the plan and, later, all reports into.")
     plan.add_argument(
