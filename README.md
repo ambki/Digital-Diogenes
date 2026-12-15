@@ -773,28 +773,48 @@ were all moved keeps only its note. That is intended.
 | `--keeper` | The copy that stays |
 |---|---|
 | `oldest` (default) | The oldest copy. On an mtime tie, the alphabetically first path. |
-| `folder` | As `oldest`, except in **identical folders**: one of them keeps all its files, so their contents are never split. |
+| `folder` | Folders that share files keep them together: the folder holding **all the files they share** keeps them. Otherwise as `oldest`. |
 
-**Identical folders** hold exactly the same files: the same number of files
-with the same hashes (names don't matter) and nothing else. Each folder is
-compared on the files directly in it; a subfolder is compared on its own.
-`desktop.ini`, `thumbs.db` and the scripts' notes don't count. Because the
-duplicates CSV only lists duplicated files, `plan` lists each candidate
-folder on the volume once, to make sure it has no other files. A folder with
-an extra file, or one that can't be listed, isn't identical and follows the
-`oldest` rule.
+**How `folder` decides.** For each duplicated file, `plan` looks at the
+folders holding a copy of it and at the files any two of those folders have
+in common (the **shared files**):
 
-Of a set of identical folders, the one that keeps the files is the one with
-the most **outright oldest** copies within the set; on a tie, the
-alphabetically first folder path. Example: `A` and `B` hold the same three
-files; `x` is older in `B`, `y` and `z` in `A`. With `oldest`, `x` stays in
-`B` and `y`, `z` in `A`: the folder is split. With `folder`, `A` (two oldest
-copies against one) keeps all three, and `B`'s copies move.
+1. A folder holding all the shared files (a **container**) keeps this file.
+   What else the folders hold doesn't matter.
+2. Several containers (always the case with two folders): the one holding
+   the **outright oldest** copy of the most shared files keeps them; on a
+   tie, the alphabetically first folder path.
+3. No container: the `oldest` rule.
 
-Files outside identical folders (partial overlaps, folders with extra files,
-copies within one folder) follow the `oldest` rule. If one file is in two
-different sets of identical folders, only one copy can stay; the plan
-summary counts those.
+Every file with copies in the same folders gets the same answer, so those
+files are never split between the folders. The order in which files are
+processed doesn't matter: the whole plan is decided from the scan before
+anything moves. Only duplicate copies move; files found in one folder only
+stay where they are.
+
+Examples:
+
+| Folders | Result with `folder` | With `oldest` |
+|---|---|---|
+| `A` {x, y, z, a1}, `B` {x, y, z}. `x` older in `B`, `y`, `z` older in `A` | `A` keeps x, y, z (two oldest copies against one); `B`'s move | x stays in `B`, y and z in `A`: split |
+| `S1` {s, t, u, extra}, `S2` {s, t}, `S3` {s, u}. `s` oldest in `S2` | `s` stays in `S1`, the only folder holding all of s, t, u. `t` and `u` are decided pair by pair (`S1`–`S2`, `S1`–`S3`) | `s` stays in `S2` |
+| `N1` {n, a, c}, `N2` {n, a, b}, `N3` {n, b, c} | no folder holds a, b, c and n, so `n`'s oldest copy stays | same |
+
+Details:
+
+- Each folder is compared on the files **directly in it**. A subfolder is a
+  folder of its own: `Exp1\` and `Exp1\raw\` are decided separately.
+- `desktop.ini`, `thumbs.db` and the pipeline's own files (see below) never
+  count as shared files.
+- **Common files don't link folders.** Files with more than
+  `--folder-max-copies` copies (default 20) or smaller than
+  `--folder-min-size` (default 1KB) follow `oldest` and are ignored when
+  comparing folders. Without these limits, pipeline logs (a 9-byte
+  `_stderr` in thousands of run folders), R libraries and the like would link
+  thousands of unrelated folders. On a 728,000-file volume, those groups were
+  under 1% of the space but over 99% of the folder links.
+- No folder is read on the volume: everything comes from the duplicates
+  CSV.
 
 **`--prefer-remove FOLDER|PATTERN ...`** names folders whose copies always
 move. In each group, if at least one copy is outside them, the keeper is
@@ -810,9 +830,9 @@ stay, so `--keeper` chooses among them. With `--prefer-remove "R:\F2"
 | F1, F3, F4 | the older of F1 and F3 | the other one, and F4 |
 | F2, F4 | by `--keeper` | the other one |
 
-It overrides `--keeper folder` too: of a set of identical folders, one
-outside the `--prefer-remove` folders keeps the files. If all of them are
-inside but the file also has a copy elsewhere, that copy stays. Folders and
+It comes before `--keeper folder` too: the folders inside `--prefer-remove`
+are left out of the comparison whenever a copy outside them exists, so a
+folder outside them keeps the shared files. Folders and
 wildcards work as in `--exclude` (a folder means everything below it, a
 folder must be under `--root`). A wildcard is matched against the **full
 path**, so keep it specific: `'*\Temp*'` also matches every file under a
@@ -828,9 +848,25 @@ decides. `full` uses every stored digit. `minute` also treats copies that a
 copy tool stored 1–2 s apart (2-second rounding) as equally old.
 
 Each keeper row's `detail` column says why it was chosen: `oldest copy`,
-`oldest copy (same mtime … alphabetically first)`, or `identical folders:
-kept with the rest of this folder`. The rule used is recorded in the plan's
-settings file.
+`oldest copy (same mtime … alphabetically first)`, or with `folder`: `folder
+rule: the only folder holding all files shared among the N folders`, `… the
+one with the most oldest copies`, `… (equally old), the alphabetically
+first`, or `folder rule: no folder holds all files shared …; oldest copy`.
+The plan summary counts each case and how many keepers differ from the
+oldest copy. The rule and its options are recorded in the plan's settings
+file.
+
+### Files that are never moved
+
+- **Small files:** duplicates smaller than `--min-size` (default **1KB**)
+  stay in place (`SKIP`, `BELOW_MIN_SIZE`). Moving them saves nothing and
+  would only leave a note in their folder. `--min-size 0` moves them too
+  (empty files are always skipped).
+- **The pipeline's own files, whatever their size:** `original_file_location.txt`
+  (this script's notes), `archived_files_location.txt` and
+  `_archived_to_tape.csv` (archive_old_files_V2.py's notes and tape index).
+  Also always excluded: `desktop.ini`, `thumbs.db` and anything under a
+  `.git` folder.
 
 ### Requirements
 
@@ -902,6 +938,36 @@ python quarantine_duplicates_V2.py plan `
 
 python quarantine_duplicates_V2.py execute   --plan "C:\reports\quarantine\move_plan_20261006_121052.csv"
 python quarantine_duplicates_V2.py remaining --plan "C:\reports\quarantine\move_plan_20261006_121052.csv"
+```
+
+The same `plan` with every optional argument (the values shown other than
+defaults are examples):
+
+```powershell
+python quarantine_duplicates_V2.py plan `
+    --duplicates-csv "C:\reports\duplicates_analysis\duplicates_report_folder_duplicates.csv" `
+    --root   "R:\" `
+    --output "C:\reports\quarantine" `
+    --keeper folder `
+    --mtime-precision second `
+    --folder-max-copies 20 `
+    --folder-min-size 1KB `
+    --prefer-remove "R:\Scratch" "*\Temp copies\*" `
+    --min-size 1KB `
+    --exclude "R:\Program Files" "*.ini" `
+    --no-preflight `
+    --workers 8 `
+    --io-timeout 10
+```
+
+And the other commands with all their options:
+
+```powershell
+python quarantine_duplicates_V2.py execute   --plan "C:\reports\quarantine\move_plan_20261006_121052.csv" --output "C:\reports\quarantine" --threading --workers 8 --io-timeout 10
+python quarantine_duplicates_V2.py execute   --plan "C:\reports\quarantine\move_plan_20261006_121052.csv" --retry-failed --no-verify
+python quarantine_duplicates_V2.py verify    --plan "C:\reports\quarantine\move_plan_20261006_121052.csv" --threading --workers 8
+python quarantine_duplicates_V2.py undo      --plan "C:\reports\quarantine\move_plan_20261006_121052.csv" --workers 8
+python quarantine_duplicates_V2.py remaining --plan "C:\reports\quarantine\move_plan_20261006_121052.csv" --raw-csv "C:\reports\duplicates_analysis\duplicates_report_raw.csv"
 ```
 
 ### Usage
@@ -1152,7 +1218,7 @@ network round trip costs roughly 5–50 ms on a share.
 | Command | Bar | What it does | Touches the volume |
 |---|---|---|---|
 | `plan` | Choosing keepers | Reads the duplicates CSV once and picks each group's keeper (`--keeper`, `--mtime-precision`). | No |
-| `plan` | Reading candidate identical folders, Counting files in candidate folders | Only with `--keeper folder`: reads the files of folders that may be identical, then lists each of those folders once to make sure it holds nothing else. | Counting: **yes**, one folder listing per candidate folder |
+| `plan` | Applying the folder rule | Only with `--keeper folder`: reads the duplicates CSV a second time and, per group, compares the folders holding its copies (see *Choosing the keeper*). About 30 s for 728,000 files. | No |
 | `plan` | **Building plan + pre-flight checks** | Per block of 20,000 rows: normalizes each path, checks it's under `--root`, works out its destination, keeper, role and filters (empty, `--min-size`, exclude patterns), then runs the **pre-flight checks** and appends the block to the plan. Pre-flight is one "stat" (an existence + size + modified-time query, no content read) per path involved in a move: every keeper (once per group), every duplicate to move, and every destination (skipped while `duplicates\` doesn't exist yet). Confirms keepers and duplicates still match the scan and that destinations are free; failures become `SKIP` with a reason. With `--no-preflight` the bar is just "Building plan". | Pre-flight: **yes**, about one round trip per keeper + 1–2 per file to move. By far the longest part of `plan` (see below). The rest: no. |
 | `execute` | Validating plan | Checks every plan row's `check` fingerprint and `role` (only `MOVE`↔`SKIP` edits allowed). | No |
 | `execute` | **Moving duplicates** | Per file, on `--workers` threads: stat original + destination, keeper check (once per group), create the destination folder, rename, append the note line, append the journal line. | **Yes**: a few round trips per file. Time depends on file count, not size. |
@@ -1227,12 +1293,14 @@ round it.
 | `plan` | `--duplicates-csv` | `<stem>_folder_duplicates.csv` from `duplicates_check_V2.py --folder`. Required. |
 | | `--keeper` | Which copy of each group stays: `oldest` or `folder`, see *Choosing the keeper*. Default: `oldest`. |
 | | `--mtime-precision` | How precisely copies are compared by age: `full`, `second` or `minute`, see *Choosing the keeper*. Default: `second`. |
+| | `--folder-max-copies` | `--keeper folder` only: groups with more copies than this don't link folders and keep their oldest copy. At least 2. Default: 20. |
+| | `--folder-min-size` | `--keeper folder` only: files smaller than this (`500KB`, `1MB`, or bytes) don't link folders and keep their oldest copy. Default: 1KB. |
 | | `--prefer-remove` | Folders or wildcard patterns (as in `--exclude`) whose copies always move when a copy outside them exists. Overrides `--keeper`. See *Choosing the keeper*. |
 | | `--summary-csv` | No longer needed; accepted and ignored. |
 | | `--root` | The scanned folder (`--folder` of duplicates_check_V2.py). `duplicates` is created directly under it. Required. |
 | | `--output` | Folder for the plan and, later, all reports. Can't be inside `<root>\duplicates`. Required. |
-| | `--min-size` | Skip duplicates smaller than this: `500KB`, `1MB`, `2GB`, or bytes. Default: 0 (only empty files skipped). |
-| | `--exclude` | Extra folders or wildcard patterns never to move, case-insensitive: a folder path (`"R:\Program Files"`) means that folder and everything in it; a wildcard is matched against the file name or full path, e.g. `*.ini "*\Program Files\*"`. A folder must be under `--root`. The summary counts the duplicates excluded per pattern and warns about one that matched nothing. Same rules as in archive_old_files_V2.py (*Excluding folders*). Always excluded: `desktop.ini`, `thumbs.db`, `*\.git\*`, `original_file_location.txt`. |
+| | `--min-size` | Leave duplicates smaller than this in place: `500KB`, `1MB`, `2GB`, or bytes. Default: 1KB. `0` skips only empty files. |
+| | `--exclude` | Extra folders or wildcard patterns never to move, case-insensitive: a folder path (`"R:\Program Files"`) means that folder and everything in it; a wildcard is matched against the file name or full path, e.g. `*.ini "*\Program Files\*"`. A folder must be under `--root`. The summary counts the duplicates excluded per pattern and warns about one that matched nothing. Same rules as in archive_old_files_V2.py (*Excluding folders*). Always excluded: `desktop.ini`, `thumbs.db`, `*\.git\*` and the pipeline's own files `original_file_location.txt`, `archived_files_location.txt`, `_archived_to_tape.csv`. |
 | | `--no-preflight` | Don't check the files on the volume while planning. Recommended for large volumes; `execute` still checks each file. |
 | | `--workers` | Threads for the pre-flight file checks. Default: 8. |
 | `execute` | `--plan` | The reviewed `move_plan_<timestamp>.csv`. Required. |
@@ -1273,8 +1341,11 @@ aren't re-litigated.
 - **Keeper = oldest copy** by default; ties (equal mtime, to
   `--mtime-precision`) go to the first path alphabetically, as in
   duplicates_check_V2.py's `oldest_path`. `plan` chooses it from the
-  duplicates CSV itself, so `--keeper folder` can keep identical folders
-  whole.
+  duplicates CSV itself, so `--keeper folder` can keep the files folders
+  share together.
+- **Tiny files and the pipeline's own files stay** (`--min-size` 1KB by
+  default, default excludes): moving them saves no space and would scatter
+  notes, or break the pipeline's own records.
 - **Mirrored folder structure** in `duplicates`: no name collisions, the
   origin is readable from the path, and undo is trivial.
 - **One appended `original_file_location.txt` per source folder**, one line

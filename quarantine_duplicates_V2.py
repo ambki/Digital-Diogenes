@@ -34,7 +34,6 @@ from diogenes_common import (
     _fmt_mtime,
     _is_under,
     _key,
-    _list_directory_with_timeout,
     _note_lock,
     _now,
     _print_counts,
@@ -78,26 +77,33 @@ NOTE_HEADER = (
     "# Duplicate files moved out of this folder by quarantine_duplicates_V2.py. "
     "Each line: the moved file, where it is now, and the identical copy that was kept.\n"
 )
-DEFAULT_EXCLUDES = ["desktop.ini", "thumbs.db", "*\\.git\\*", NOTE_FILENAME]
+# Files this pipeline writes itself (this script's notes, and
+# archive_old_files_V2.py's notes and tape index): never moved, whatever
+# their size, and never part of a folder's contents.
+PIPELINE_FILES = [NOTE_FILENAME, "archived_files_location.txt", "_archived_to_tape.csv"]
+DEFAULT_EXCLUDES = ["desktop.ini", "thumbs.db", "*\\.git\\*", *PIPELINE_FILES]
+# plan --min-size: smaller duplicates stay in place (moving them saves
+# nothing and leaves a note in their folder instead).
+DEFAULT_MIN_SIZE = 1024
 
 # Which copy of a duplicate group stays in place (plan --keeper):
 #   oldest - the oldest copy; on an mtime tie, the alphabetically first path.
-#   folder - as oldest, except in identical folders (folders holding exactly
-#            the same files: same number, same hashes, nothing else). There
-#            one folder keeps all its files and the other folders' copies
-#            move, so a folder's contents are never split between copies.
+#   folder - folders that share files keep them together: the folder that
+#            holds all the files shared among the folders with a copy keeps
+#            them (see apply_folder_rule); otherwise as oldest.
 KEEPER_RULES = ["oldest", "folder"]
 # plan --mtime-precision: mtimes are cut to this many seconds before copies
 # are compared by age (None: every stored digit), so copies within the same
 # second/minute count as equally old.
 MTIME_PRECISIONS = {"full": None, "second": 1.0, "minute": 60.0}
+# --keeper folder: groups with more copies than this, or files smaller than
+# this, don't link folders (pipeline logs, R libraries and the like would
+# otherwise link thousands of unrelated folders); they follow oldest.
+DEFAULT_FOLDER_MAX_COPIES = 20
+DEFAULT_FOLDER_MIN_SIZE = 1024
 # Files that aren't part of a folder's contents when comparing folders:
-# system files, and the notes this script and archive_old_files_V2.py
-# write (names lowercased).
-FOLDER_IGNORED_NAMES = {
-    "desktop.ini", "thumbs.db", NOTE_FILENAME.lower(),
-    "archived_files_location.txt", "_archived_to_tape.csv",
-}
+# system files and the pipeline's own files (names lowercased).
+FOLDER_IGNORED_NAMES = {"desktop.ini", "thumbs.db", *(name.lower() for name in PIPELINE_FILES)}
 
 # Memory: every command streams its CSVs in blocks of CHUNK_ROWS rows (set
 # in diogenes_common.py) rather than loading them whole. At ~6 million
@@ -305,9 +311,6 @@ def iter_groups(duplicates_csv: str | Path) -> Iterator[pd.DataFrame]:
 # Keepers: which copy of each group stays in place (plan --keeper)
 # --------------------------------------------------------------------------
 
-_HASH_MASK = (1 << 64) - 1
-
-
 def _age(mtime: str, step: float | None) -> float:
     """Comparable age of a copy: its mtime cut to `step` seconds. Unknown mtimes sort last."""
     try:
@@ -331,6 +334,25 @@ def _content_file(full_path: str, duplicates_prefix: str) -> bool:
     )
 
 
+def _links_folders(args: argparse.Namespace, copies: int, size_bytes: str) -> str | None:
+    """Why a group doesn't link folders for --keeper folder (a stats key), or None if it does."""
+    if copies > args.folder_max_copies:
+        return "folder_not_linking_copies"
+    try:
+        size = float(size_bytes)
+    except ValueError:
+        size = 0.0
+    return "folder_not_linking_size" if size < args.folder_min_size else None
+
+
+def _groups(block: pd.DataFrame) -> Iterator[tuple[int, int]]:
+    """(start, end) row range of every md5 group in a block of whole groups."""
+    md5s = block["md5"].to_numpy()
+    starts = np.flatnonzero(np.r_[True, md5s[1:] != md5s[:-1]])
+    ends = np.r_[starts[1:], len(md5s)]
+    return zip(starts.tolist(), ends.tolist())
+
+
 class Keepers:
     """The chosen keeper per group (md5 -> path), why it was chosen, and statistics."""
 
@@ -343,6 +365,61 @@ class Keepers:
         self.removable: Callable[[str], str | None] = lambda path: None
         self.remove_matched: Counter = Counter()
 
+    def pool(self, start: int, end: int, matched: list | None) -> tuple[list[int], bool]:
+        """
+        The copies the keeper is chosen from, and whether --prefer-remove
+        restricted them: the copies outside the --prefer-remove folders, if
+        the group has copies both outside and inside them.
+        """
+        everything = list(range(start, end))
+        if matched:
+            outside = [i for i in everything if matched[i] is None]
+            if 0 < len(outside) < len(everything):
+                return outside, True
+        return everything, False
+
+
+class FolderFiles:
+    """
+    --keeper folder: the linking files directly in each folder, as sorted
+    arrays of md5 fingerprints with the oldest age of each in that folder.
+    Kept as numpy arrays (24 bytes per file), not Python sets, so millions
+    of duplicates fit in memory.
+    """
+
+    def __init__(self) -> None:
+        self._parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+
+    def add(self, folders: list[int], tokens: list[int], ages: list[float]) -> None:
+        if folders:
+            self._parts.append((
+                np.array(folders, dtype=np.uint64), np.array(tokens, dtype=np.uint64),
+                np.array(ages, dtype=np.float64),
+            ))
+
+    def finish(self) -> None:
+        if self._parts:
+            folders, tokens, ages = (np.concatenate(p) for p in zip(*self._parts))
+        else:
+            folders = tokens = np.zeros(0, np.uint64)
+            ages = np.zeros(0, np.float64)
+        self._parts = []
+        order = np.lexsort((ages, tokens, folders))
+        folders, tokens, ages = folders[order], tokens[order], ages[order]
+        # Several copies of one file in one folder: keep the oldest.
+        first = np.r_[True, (folders[1:] != folders[:-1]) | (tokens[1:] != tokens[:-1])]
+        folders, self._tokens, self._ages = folders[first], tokens[first], ages[first]
+        self._keys, self._starts = np.unique(folders, return_index=True)
+        self._ends = np.r_[self._starts[1:], len(folders)].astype(np.int64)
+
+    def files(self, folder_key: int) -> tuple[np.ndarray, np.ndarray]:
+        """Sorted md5 fingerprints of a folder's linking files, and their ages."""
+        i = int(np.searchsorted(self._keys, np.uint64(folder_key)))
+        if i == len(self._keys) or self._keys[i] != np.uint64(folder_key):
+            return np.zeros(0, np.uint64), np.zeros(0, np.float64)
+        s, e = self._starts[i], self._ends[i]
+        return self._tokens[s:e], self._ages[s:e]
+
 
 def choose_keepers(args: argparse.Namespace, duplicates_dir: str) -> Keepers:
     """
@@ -352,10 +429,10 @@ def choose_keepers(args: argparse.Namespace, duplicates_dir: str) -> Keepers:
 
     Every group first gets the oldest copy (mtime cut to --mtime-precision;
     on a tie the alphabetically first path, as duplicates_check_V2.py's
-    `oldest_path` does). With --keeper folder, identical folders then
-    override that for their files (see apply_folder_rule).
+    `oldest_path` does). With --keeper folder, folders that share files
+    then override that for their shared files (see apply_folder_rule).
 
-    --prefer-remove overrides both: if a group has copies outside the
+    --prefer-remove comes before both: if a group has copies outside the
     --prefer-remove folders, the keeper is chosen among those only, so every
     copy inside them moves. If all copies are inside, the rules above choose
     among all of them, since one copy has to stay.
@@ -367,161 +444,155 @@ def choose_keepers(args: argparse.Namespace, duplicates_dir: str) -> Keepers:
     keepers = Keepers()
     if args.prefer_remove:
         keepers.removable = build_exclude_matcher(args.prefer_remove)
-    # --keeper folder: per folder (by path fingerprint), the number of
-    # listed content files and an order-independent fingerprint of their
-    # hashes. Folders with the same pair are candidates for being identical.
-    folder_count: dict[int, int] = {}
-    folder_digest: dict[int, int] = {}
+    folder_files = FolderFiles()
 
     with tqdm(total=count_rows(args.duplicates_csv), desc="Choosing keepers", unit="file") as progress:
         for block in iter_groups(args.duplicates_csv):
-            paths = block["path"].tolist()
+            fulls = [os.path.abspath(p) for p in block["path"]]
             md5s = block["md5"].tolist()
+            sizes = block["size_bytes"].tolist()
             ages = [_age(m, step) for m in block["mtime"]]
-            matched = [keepers.removable(os.path.abspath(p)) for p in paths] if args.prefer_remove else None
+            matched = [keepers.removable(p) for p in fulls] if args.prefer_remove else None
             if matched:
                 keepers.remove_matched.update(m for m in matched if m)
-            start, n = 0, len(paths)
-            while start < n:
-                end = start + 1
-                while end < n and md5s[end] == md5s[start]:
-                    end += 1
-                pool = range(start, end)
-                restricted = False
-                if matched:
-                    outside = [i for i in pool if matched[i] is None]
-                    if 0 < len(outside) < end - start:
-                        pool, restricted = outside, True
-                        keepers.stats["groups_prefer_remove"] += 1
-                best = min(pool, key=lambda i: (ages[i], paths[i]))
+            link_folders: list[int] = []
+            link_tokens: list[int] = []
+            link_ages: list[float] = []
+            for start, end in _groups(block):
+                md5 = md5s[start]
+                pool, restricted = keepers.pool(start, end, matched)
+                if restricted:
+                    keepers.stats["groups_prefer_remove"] += 1
+                best = min(pool, key=lambda i: (ages[i], fulls[i]))
                 tied = sum(1 for i in pool if ages[i] == ages[best])
-                keepers.path[md5s[start]] = os.path.abspath(paths[best])
+                keepers.path[md5] = fulls[best]
                 where = " outside the --prefer-remove folders" if restricted else ""
-                keepers.detail[md5s[start]] = (
+                keepers.detail[md5] = (
                     f"oldest copy{where}" if tied == 1
                     else f"oldest copy{where} ({tie_note} as {tied - 1} other(s); alphabetically first)"
                 )
-                start = end
-            if folder_rule:
-                for path, md5 in zip(paths, md5s):
-                    full = os.path.abspath(path)
-                    if not _content_file(full, duplicates_prefix):
-                        continue
-                    key = path_hash(os.path.dirname(full))
-                    folder_count[key] = folder_count.get(key, 0) + 1
-                    folder_digest[key] = (folder_digest.get(key, 0) + _md5_token(md5)) & _HASH_MASK
+                if not folder_rule:
+                    continue
+                not_linking = _links_folders(args, end - start, sizes[start])
+                if not_linking:
+                    keepers.stats[not_linking] += 1
+                    continue
+                token = _md5_token(md5)
+                for i in range(start, end):
+                    if _content_file(fulls[i], duplicates_prefix):
+                        link_folders.append(path_hash(os.path.dirname(fulls[i])))
+                        link_tokens.append(token)
+                        link_ages.append(ages[i])
+            folder_files.add(link_folders, link_tokens, link_ages)
             progress.update(len(block))
 
     if folder_rule:
-        apply_folder_rule(args, keepers, folder_count, folder_digest, step, duplicates_prefix)
+        folder_files.finish()
+        apply_folder_rule(args, keepers, folder_files, step, duplicates_prefix)
     return keepers
 
 
+def _folder_decision(keys: list[int], paths: dict[int, str], folder_files: FolderFiles) -> tuple[int | None, str, int]:
+    """
+    Which of these folders keeps the files they share: (folder, how it was
+    decided, number of folders holding all shared files). The shared files
+    are those any two of the folders have in common; a folder holding all of
+    them (whatever else it holds) is a container. Several containers (always
+    the case with two folders): the one holding the oldest copy of the most
+    shared files, then the alphabetically first folder path. No container:
+    (None, "none", 0) - the oldest rule decides.
+    """
+    files = [folder_files.files(k) for k in keys]
+    shared = np.zeros(0, np.uint64)
+    for i in range(len(keys)):
+        for j in range(i + 1, len(keys)):
+            shared = np.union1d(shared, np.intersect1d(files[i][0], files[j][0], assume_unique=True))
+    containers = [n for n, (tokens, _) in enumerate(files) if np.isin(shared, tokens, assume_unique=True).all()]
+    if not containers:
+        return None, "none", 0
+    if len(containers) == 1:
+        return keys[containers[0]], "container", 1
+    # Ages of the shared files in each container (rows) - all present there.
+    ages = np.vstack([files[n][1][np.searchsorted(files[n][0], shared)] for n in containers])
+    oldest = ages.min(axis=0)
+    at_oldest = ages == oldest
+    outright = at_oldest & (at_oldest.sum(axis=0) == 1)
+    wins = outright.sum(axis=1)
+    ranked = sorted(range(len(containers)), key=lambda r: (-wins[r], paths[keys[containers[r]]]))
+    first, second = ranked[0], ranked[1]
+    how = "age" if wins[first] > wins[second] else "alphabetical"
+    return keys[containers[first]], how, len(containers)
+
+
 def apply_folder_rule(
-    args: argparse.Namespace, keepers: Keepers, folder_count: dict[int, int],
-    folder_digest: dict[int, int], step: float | None, duplicates_prefix: str,
+    args: argparse.Namespace, keepers: Keepers, folder_files: FolderFiles,
+    step: float | None, duplicates_prefix: str,
 ) -> None:
     """
-    --keeper folder: find the identical folders and make one of each set
-    keep all its files.
+    --keeper folder: folders that share files keep them together.
 
-    Folders are compared on the files directly in them (each subfolder is
-    compared on its own). Two folders are identical when they hold the same
-    number of files with the same hashes and nothing else: the listing only
-    holds duplicated files, so each candidate folder is listed on disk to
-    make sure it has no other files (system files and notes don't count). A
-    folder that can't be listed is left to the oldest rule.
-
-    The folder that keeps the files is the one holding the most outright
-    oldest copies within its set (cut to --mtime-precision); on a tie, the
-    alphabetically first folder path. If a file is in two different sets
-    of identical folders, only one copy can stay: the oldest of the copies
-    in those sets' keeping folders (then alphabetical).
+    For every linking group (at most --folder-max-copies copies, at least
+    --folder-min-size) the folders holding its copies (after --prefer-remove
+    has removed its folders from the choice) are compared on their linking
+    files directly in them - each subfolder is a folder of its own. The
+    folder that holds all the files shared among them keeps this file too
+    (see _folder_decision), so every group with copies in the same folders
+    is kept in the same folder. With no such folder, the oldest copy stays.
+    Only duplicate copies ever move; files found in one folder only stay.
     """
-    by_signature: dict[tuple[int, int], list[int]] = {}
-    for key, count in folder_count.items():
-        by_signature.setdefault((count, folder_digest[key]), []).append(key)
-    candidates = {key for keys in by_signature.values() if len(keys) > 1 for key in keys}
-    del by_signature
-    if not candidates:
-        return
-
-    # The candidates' files: folder fingerprint -> [folder path, [(md5, age, path), ...]].
-    folders: dict[int, list] = {}
-    with tqdm(total=count_rows(args.duplicates_csv), desc="Reading candidate identical folders", unit="file") as progress:
-        for chunk in iter_csv(args.duplicates_csv, ["path", "mtime", "md5"]):
-            for path, mtime, md5 in zip(chunk["path"], chunk["mtime"], chunk["md5"]):
-                full = os.path.abspath(path)
-                if not _content_file(full, duplicates_prefix):
+    decisions: dict[tuple[int, ...], tuple[int | None, str, int]] = {}
+    with tqdm(total=count_rows(args.duplicates_csv), desc="Applying the folder rule", unit="file") as progress:
+        for block in iter_groups(args.duplicates_csv):
+            fulls = [os.path.abspath(p) for p in block["path"]]
+            md5s = block["md5"].tolist()
+            sizes = block["size_bytes"].tolist()
+            mtimes = block["mtime"].tolist()
+            for start, end in _groups(block):
+                if _links_folders(args, end - start, sizes[start]):
                     continue
-                folder = os.path.dirname(full)
-                key = path_hash(folder)
-                if key in candidates:
-                    folders.setdefault(key, [folder, []])[1].append((md5, _age(mtime, step), full))
-            progress.update(len(chunk))
-
-    def _files_on_disk(folder: str) -> int | None:
-        _, filenames, error = _list_directory_with_timeout(folder, args.io_timeout)
-        if error is not None:
-            return None
-        return sum(1 for name in filenames if name.lower() not in FOLDER_IGNORED_NAMES)
-
-    keys = list(folders)
-    with ThreadPoolExecutor(max_workers=args.workers) as executor:
-        on_disk = list(tqdm(
-            _bounded_map(executor, lambda k: _files_on_disk(folders[k][0]), keys, args.workers * 64),
-            total=len(keys), desc="Counting files in candidate folders", unit="folder",
-        ))
-    sets: dict[tuple, list[int]] = {}
-    for key, count in zip(keys, on_disk):
-        files = folders[key][1]
-        if count is None:
-            keepers.stats["folders_unreadable"] += 1
-        elif count != len(files):
-            keepers.stats["folders_with_other_files"] += 1
-        else:
-            sets.setdefault(tuple(sorted(md5 for md5, _, _ in files)), []).append(key)
-
-    def _all_removable(key: int) -> bool:
-        return all(keepers.removable(path) for _, _, path in folders[key][1])
-
-    # md5 -> copies in the keeping folders: (age, path, set number, folders in that set).
-    kept_copies: dict[str, list[tuple]] = {}
-    for number, members in enumerate(m for m in sets.values() if len(m) > 1):
-        oldest: dict[str, list[tuple[float, int]]] = {}
-        for key in members:
-            per_md5: dict[str, float] = {}
-            for md5, age, _ in folders[key][1]:
-                if age < per_md5.get(md5, math.inf):
-                    per_md5[md5] = age
-            for md5, age in per_md5.items():
-                oldest.setdefault(md5, []).append((age, key))
-        wins: Counter = Counter()
-        for copies in oldest.values():
-            copies.sort()
-            if len(copies) == 1 or copies[0][0] < copies[1][0]:
-                wins[copies[0][1]] += 1
-        # --prefer-remove first: a folder whose files all match it keeps
-        # the files only if every folder of the set does.
-        winner = min(members, key=lambda k: (_all_removable(k), -wins[k], folders[k][0]))
-        keepers.stats["identical_sets"] += 1
-        keepers.stats["identical_folders"] += len(members)
-        for md5, age, path in folders[winner][1]:
-            kept_copies.setdefault(md5, []).append((age, path, number, len(members)))
-
-    for md5, copies in kept_copies.items():
-        age, path, _, set_size = min(copies, key=lambda c: (keepers.removable(c[1]) is not None, c[0], c[1]))
-        if len({c[2] for c in copies}) > 1:
-            keepers.stats["files_in_several_sets"] += 1
-        if keepers.removable(path) and not keepers.removable(keepers.path[md5]):
-            # Every identical folder of this file is in a --prefer-remove
-            # folder, but the group has a copy outside them, which wins.
-            keepers.stats["folder_rule_overridden"] += 1
-            continue
-        if os.path.normcase(keepers.path[md5]) != os.path.normcase(path):
-            keepers.stats["keepers_changed"] += 1
-        keepers.path[md5] = path
-        keepers.detail[md5] = f"identical folders: kept with the rest of this folder ({set_size} identical folders)"
+                matched = None
+                if args.prefer_remove:
+                    # Indexed like the block; only this group's entries are read.
+                    matched = [None] * start + [keepers.removable(fulls[i]) for i in range(start, end)]
+                pool, restricted = keepers.pool(start, end, matched)
+                in_folder: dict[int, list[int]] = {}
+                paths: dict[int, str] = {}
+                for i in pool:
+                    if _content_file(fulls[i], duplicates_prefix):
+                        folder = os.path.dirname(fulls[i])
+                        key = path_hash(folder)
+                        in_folder.setdefault(key, []).append(i)
+                        paths[key] = folder
+                if len(in_folder) < 2:
+                    continue
+                keepers.stats["folder_groups"] += 1
+                keys = tuple(sorted(in_folder))
+                if keys not in decisions:
+                    decisions[keys] = _folder_decision(list(keys), paths, folder_files)
+                winner, how, containers = decisions[keys]
+                md5 = md5s[start]
+                where = " outside the --prefer-remove folders" if restricted else ""
+                if winner is None:
+                    keepers.stats["folder_no_container"] += 1
+                    keepers.detail[md5] = (
+                        f"folder rule: no folder holds all files shared among the {len(keys)} folders{where}; "
+                        + keepers.detail[md5]
+                    )
+                    continue
+                keeper = fulls[min(in_folder[winner], key=lambda i: (_age(mtimes[i], step), fulls[i]))]
+                if os.path.normcase(keeper) != os.path.normcase(keepers.path[md5]):
+                    keepers.stats["keepers_changed"] += 1
+                keepers.path[md5] = keeper
+                keepers.stats[f"folder_by_{how}"] += 1
+                keepers.detail[md5] = {
+                    "container": f"folder rule: the only folder{where} holding all files shared among the "
+                                 f"{len(keys)} folders",
+                    "age": f"folder rule: of {containers} folders{where} holding all shared files, the one "
+                           "with the most oldest copies",
+                    "alphabetical": f"folder rule: of {containers} folders{where} holding all shared files "
+                                    "(equally old), the alphabetically first",
+                }[how]
+            progress.update(len(block))
 
 
 # --------------------------------------------------------------------------
@@ -746,6 +817,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
     check_exclude_patterns(args.prefer_remove, root_abs, "--prefer-remove")
     print(
         f"Keeper rule: --keeper {args.keeper}, --mtime-precision {args.mtime_precision}"
+        + (f", --folder-max-copies {args.folder_max_copies}, --folder-min-size {args.folder_min_size} bytes"
+           if args.keeper == "folder" else "")
         + (", --prefer-remove " + " ".join(f"'{p}'" for p in args.prefer_remove) if args.prefer_remove else "")
     )
     keepers = choose_keepers(args, duplicates_dir)
@@ -801,6 +874,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
         "keeper": args.keeper,
         "mtime_precision": args.mtime_precision,
         "prefer_remove": args.prefer_remove or [],
+        "folder_max_copies": args.folder_max_copies if args.keeper == "folder" else None,
+        "folder_min_size_bytes": args.folder_min_size if args.keeper == "folder" else None,
         "keeper_stats": dict(keepers.stats),
         "min_size_bytes": args.min_size,
         "exclude_patterns": DEFAULT_EXCLUDES + (args.exclude or []),
@@ -821,24 +896,17 @@ def cmd_plan(args: argparse.Namespace) -> None:
     if args.keeper == "folder":
         s = keepers.stats
         print(
-            f"Identical folders: {s['identical_sets']} set(s) of {s['identical_folders']} folder(s); "
-            f"keeper changed from the oldest copy for {s['keepers_changed']} group(s)."
+            f"Folder rule: {s['folder_groups']} group(s) with copies in several folders. Kept in the only folder "
+            f"holding all shared files: {s['folder_by_container']} | in the one with the most oldest copies: "
+            f"{s['folder_by_age']} | alphabetically first (equally old): {s['folder_by_alphabetical']} | "
+            f"no such folder, oldest copy: {s['folder_no_container']}."
         )
-        if s["folders_with_other_files"] or s["folders_unreadable"]:
-            print(
-                f"  Not identical after listing them: {s['folders_with_other_files']} folder(s) also hold other "
-                f"files; {s['folders_unreadable']} folder(s) couldn't be listed (oldest rule used)."
-            )
-        if s["files_in_several_sets"]:
-            print(
-                f"  {s['files_in_several_sets']} file(s) are in more than one set of identical folders; only one "
-                "copy can stay, so those sets aren't kept whole for these files (see the keepers' detail)."
-            )
-        if s["folder_rule_overridden"]:
-            print(
-                f"  {s['folder_rule_overridden']} file(s) of identical folders that are all in --prefer-remove "
-                "folders stay elsewhere instead (a copy outside those folders exists)."
-            )
+        print(f"  Keeper changed from the oldest copy for {s['keepers_changed']} group(s).")
+        print(
+            f"  Not linking folders (oldest copy): {s['folder_not_linking_copies']} group(s) with more than "
+            f"{args.folder_max_copies} copies, {s['folder_not_linking_size']} group(s) of files under "
+            f"{args.folder_min_size} bytes."
+        )
     if args.prefer_remove:
         print(
             f"--prefer-remove: the keeper was chosen outside these folders in {keepers.stats['groups_prefer_remove']} "
@@ -1459,10 +1527,25 @@ def parse_args() -> argparse.Namespace:
         "--keeper", choices=KEEPER_RULES, default="oldest",
         help=(
             "Which copy of each group stays in place. oldest: the oldest copy (on an mtime tie, the "
-            "alphabetically first path). folder: as oldest, but in identical folders (folders holding "
-            "exactly the same files - same number, same hashes, nothing else; each subfolder compared "
-            "on its own) one folder keeps all its files: the one with the most oldest copies, then "
-            "the alphabetically first. Default: oldest."
+            "alphabetically first path). folder: folders that share files keep them together - the folder "
+            "holding all the files shared among the folders with a copy keeps them, whatever else it holds "
+            "(several such folders: the one with the most oldest copies, then the alphabetically first); "
+            "with no such folder, as oldest. Folders are compared on the files directly in them, so each "
+            "subfolder is compared on its own. Default: oldest."
+        ),
+    )
+    plan.add_argument(
+        "--folder-max-copies", type=int, default=DEFAULT_FOLDER_MAX_COPIES, metavar="N",
+        help=(
+            "--keeper folder: groups with more than N copies (pipeline logs, library files) don't link "
+            f"folders and keep their oldest copy. Default: {DEFAULT_FOLDER_MAX_COPIES}."
+        ),
+    )
+    plan.add_argument(
+        "--folder-min-size", type=parse_size, default=DEFAULT_FOLDER_MIN_SIZE, metavar="SIZE",
+        help=(
+            "--keeper folder: files smaller than this don't link folders and keep their oldest copy. "
+            "Default: 1KB."
         ),
     )
     plan.add_argument(
@@ -1485,8 +1568,11 @@ def parse_args() -> argparse.Namespace:
     plan.add_argument("--root", required=True, help="The folder that was scanned (the --folder of duplicates_check_V2.py).")
     plan.add_argument("--output", required=True, help="Folder to write the plan and, later, all reports into.")
     plan.add_argument(
-        "--min-size", type=parse_size, default=0,
-        help="Skip duplicates smaller than this (e.g. 500KB, 1MB, 2GB). Empty files are always skipped. Default: 0.",
+        "--min-size", type=parse_size, default=DEFAULT_MIN_SIZE,
+        help=(
+            "Leave duplicates smaller than this in place (e.g. 0, 500KB, 1MB, 2GB): moving them saves "
+            "nothing. Empty files are always skipped. Default: 1KB."
+        ),
     )
     plan.add_argument(
         "--exclude", nargs="+", metavar="PATTERN",
@@ -1543,6 +1629,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--io-timeout must be a positive number.")
     if args.workers < 1:
         parser.error("--workers must be a positive integer.")
+    if args.command == "plan" and args.folder_max_copies < 2:
+        parser.error("--folder-max-copies must be at least 2.")
     return args
 
 
