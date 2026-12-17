@@ -1073,7 +1073,10 @@ def execute_outcomes(prefix: Path, keep: Callable[[str], bool]) -> dict[int, tup
         return {}
     outcomes: dict[int, tuple[str, str]] = {}
     for chunk in iter_csv(full, ["status", "detail", "original_path"]):
-        chunk = chunk[chunk["status"].map(keep)]
+        # astype(bool): on an empty chunk (a results file with only its header,
+        # when nothing was moved) map() gives an object Series, which pandas
+        # would read as a column selection and drop every column.
+        chunk = chunk[chunk["status"].map(keep).astype(bool)]
         for status, detail, path in zip(chunk["status"], chunk["detail"], chunk["original_path"]):
             outcomes[path_hash(path)] = (status, detail)
     if retry.exists() and retry.stat().st_mtime > full.stat().st_mtime:

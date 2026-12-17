@@ -16,13 +16,17 @@
 # the same two folders: Setup then writes a raw listing of only those two
 # folders (<raw stem>_between_raw.csv in output_folder) and section 1 puts the
 # plan in proportion to them instead of the whole volume.
+# Section 5 (file types) reads that same listing once more, for the files that
+# aren't in the plan. Section 6 is an interactive table of the files themselves
+# (in the Viewer, and saved as a web page to open in the browser).
 #
 # Memory: a plan for a large volume is several GB (e.g. ~4 GB, ~6M rows), so it
 # is never loaded whole - it's read in chunks and each chunk is reduced to a
 # few small columns (paths are replaced by their top folder) before the next
-# one is read. Peak ~1.3 GB for such a plan.
+# one is read. Peak ~1.3 GB for such a plan. Section 6 re-reads the plan and
+# the listing, keeping full rows for at most table_cap files per group.
 #
-# Install once: install.packages(c("readr", "dplyr", "tidyr", "ggplot2", "scales", "forcats", "patchwork", "jsonlite"))
+# Install once: install.packages(c("readr", "dplyr", "tidyr", "ggplot2", "scales", "forcats", "patchwork", "jsonlite", "reactable", "htmlwidgets"))
 
 # ---- 0. Setup (run once) -----------------------------------------------------
 
@@ -34,6 +38,8 @@ library(scales)
 library(forcats)
 library(patchwork)
 library(jsonlite)
+library(reactable)
+library(htmlwidgets)
 
 # Configuration.
 # raw_path: duplicates_check_V2.py's raw listing of the same scan (section 1).
@@ -48,6 +54,7 @@ between_folders <- NULL
 
 top_n         <- 15       # folders / groups shown in the "top" charts
 chunk_rows     <- 500000    # rows read at a time (memory vs. speed)
+table_cap     <- 500      # files per group in the interactive table (the largest)
 
 # Plot style: validated default palette (light mode), categorical slots in
 # fixed order, ink for all text, hairline grid.
@@ -86,6 +93,50 @@ export_plot <- function(plot, name, width = 10, height = 6) {
   path <- file.path(output_folder, paste0(name, ".png"))
   ggsave(path, plot, width = width, height = height, dpi = 150, bg = surface)
   cat(sprintf("Saved: %s\n", path))
+}
+
+# Interactive table, one group per value of `group` (click a group to open it):
+# sort by any column, filter each column, or search them all. `group` holds
+# the group's title. Shown in the Viewer; export_table() saves it as a web page.
+files_table <- function(rows, title, subtitle, group_name = "Group") {
+  mono <- list(fontFamily = "Consolas, monospace", fontSize = "12px")
+  known <- list(
+    group         = colDef(name = group_name, minWidth = 420,
+                           grouped = JS("function(cell) { return cell.value }")),  # the title has the totals
+    file          = colDef(name = "File", minWidth = 220),
+    folder        = colDef(name = "Folder (under the root)", minWidth = 280, style = mono),
+    size_mb       = colDef(name = "Size (MB)", minWidth = 90, format = colFormat(digits = 1, separators = TRUE)),
+    modified      = colDef(name = "Modified", minWidth = 150),
+    reason        = colDef(name = "Reason", minWidth = 150),
+    detail        = colDef(name = "Detail", minWidth = 280),
+    keeper_path   = colDef(name = "Kept copy (for a moved file)", minWidth = 450, style = mono),
+    md5           = colDef(name = "md5", minWidth = 150, style = mono),
+    original_path = colDef(name = "Path", minWidth = 450, style = mono)
+  )
+  widget <- reactable(
+    rows, groupBy = "group", columns = known[intersect(names(known), names(rows))],
+    filterable = TRUE, searchable = TRUE, resizable = TRUE, striped = TRUE, compact = TRUE, wrap = FALSE,
+    defaultPageSize = 25, showPageSizeOptions = TRUE, pageSizeOptions = c(25, 100, 500),
+    theme = reactableTheme(color = ink, backgroundColor = surface, borderColor = gridcol,
+                           stripedColor = "#f3f2ee", highlightColor = "#ebeae4",
+                           headerStyle = list(color = ink2), style = list(fontFamily = "Segoe UI, sans-serif"))
+  )
+  prependContent(widget,
+    htmltools::tags$h3(title, style = sprintf("color:%s;font-family:Segoe UI,sans-serif;margin:8px 0 2px", ink)),
+    htmltools::tags$p(subtitle, style = sprintf("color:%s;font-family:Segoe UI,sans-serif;margin:0 0 10px;white-space:pre-line", ink2)))
+}
+
+# Save an interactive table as <output_folder>/<name>.html. A single file
+# needs pandoc (RStudio comes with it); without it, the page's scripts go in
+# a <name>_files folder next to it - keep the two together.
+export_table <- function(widget, name) {
+  path <- file.path(output_folder, paste0(name, ".html"))
+  single <- tryCatch({
+    saveWidget(widget, path, selfcontained = TRUE, title = name, background = surface)
+    TRUE
+  }, error = function(e) FALSE)
+  if (!single) saveWidget(widget, path, selfcontained = FALSE, title = name, background = surface)
+  cat(sprintf("Saved: %s%s\n", path, if (single) "" else sprintf(" (+ folder %s_files: pandoc not found)", name)))
 }
 
 # Two bars (Files, Space), each split 100% by `fill_column`. With `by` (a
@@ -220,6 +271,16 @@ rel_dir <- function(paths) {
 # First two folder levels, e.g. "attune\db-backup".
 top_folder <- function(dirs) sub("^([^\\\\]*(\\\\[^\\\\]*)?).*$", "\\1", dirs)
 
+# File type of a path (section 5): its lower-case extension (".fcs"), or
+# "(no extension)"; the pipeline's own notes and tape index count as
+# "pipeline note" rather than as .txt/.csv data.
+pipeline_names <- c("archived_files_location.txt", "original_file_location.txt", "_archived_to_tape.csv")
+file_type <- function(paths) {
+  name <- tolower(sub("^.*[\\\\/]", "", paths))
+  ext  <- tools::file_ext(name)
+  ifelse(name %in% pipeline_names, "pipeline note", ifelse(ext == "", "(no extension)", paste0(".", ext)))
+}
+
 reduce_chunk <- function(x, pos) {
   tibble(
     action     = x$action,
@@ -228,6 +289,7 @@ reduce_chunk <- function(x, pos) {
     size_bytes = x$size_bytes,
     folder     = top_folder(rel_dir(x$original_path)),
     side       = if (between_mode) plan_side(x$original_path) else NA_character_,
+    type       = file_type(x$original_path),
     keeper_path = ifelse(x$action == "KEEP", x$original_path, NA_character_)  # one per group
   )
 }
@@ -244,6 +306,7 @@ plan <- read_csv_chunked(
 moves       <- plan %>% filter(action == "MOVE")
 moved_files <- nrow(moves)
 moved_gb    <- sum(moves$size_bytes) / 2^30
+raw_types   <- NULL  # file types of the raw listing, read by section 5 the first time it runs
 invisible(gc())
 cat(sprintf("Plan loaded: %s rows, %s to move (%s).\n", fmt_files(nrow(plan)), fmt_files(moved_files), fmt_size(moved_gb)))
 
@@ -413,3 +476,176 @@ p_folders <- hbar(top_files, "files", "folder", fmt_files(top_files$files), spri
   )
 print(p_folders)
 export_plot(p_folders, "quarantine_top_folders", width = 13, height = 6)
+
+# ---- 5. File types: what moves and what stays ------------------------------------
+# One row of panels per outcome (and, with between_folders, per folder): the
+# file types it is made of, as a share of its files (left) and of its space
+# (right). The files outside the plan (unique / no copy in the other folder)
+# come from the raw listing, read here the first time (chunked; only the counts
+# per type are kept). Every file type is shown.
+
+if (is.null(raw_types) && !is.na(raw_path) && file.exists(raw_path)) {
+  cat(sprintf("Reading file types from: %s\n", raw_path))
+  raw_types <- read_csv_chunked(
+    raw_path,
+    DataFrameCallback$new(function(x, pos) {
+      tibble(side = if (between_mode) plan_side(x$path) else NA_character_,
+             type = file_type(x$path), gb = coalesce(x$size_gb, 0)) %>%
+        group_by(side, type) %>% summarise(files = n(), gb = sum(gb), .groups = "drop")
+    }),
+    chunk_size = chunk_rows, col_types = cols_only(path = col_character(), size_gb = col_double())
+  ) %>%
+    group_by(side, type) %>% summarise(files = sum(files), gb = sum(gb), .groups = "drop")
+}
+
+plan_types <- plan %>%
+  group_by(side, action, type) %>%
+  summarise(files = n(), gb = sum(size_bytes) / 2^30, .groups = "drop") %>%
+  mutate(outcome = recode(action, MOVE = share_levels[1], KEEP = share_levels[2], SKIP = share_levels[3])) %>%
+  select(side, outcome, type, files, gb)
+types <- plan_types
+if (!is.null(raw_types)) {
+  in_plan <- plan_types %>% group_by(side, type) %>% summarise(pf = sum(files), pg = sum(gb), .groups = "drop")
+  types <- bind_rows(types, raw_types %>%
+    left_join(in_plan, by = c("side", "type")) %>%
+    transmute(side, outcome = share_levels[4], type,
+              files = files - coalesce(pf, 0), gb = pmax(gb - coalesce(pg, 0), 0)) %>%
+    filter(files > 0))
+} else {
+  cat("No raw listing - showing the plan's files only.\n")
+}
+
+# One row per folder + outcome, in a fixed order (folder, then outcome), each
+# titled with its folder and outcome; inside each, the most files on top.
+types <- types %>%
+  mutate(outcome = factor(outcome, levels = share_levels)) %>%
+  arrange(side, outcome) %>%
+  mutate(panel = if (between_mode) paste0(side, "  \u00b7  ", outcome) else as.character(outcome),
+         panel = factor(panel, levels = unique(panel))) %>%
+  group_by(panel) %>%
+  mutate(files_share = files / sum(files), gb_share = if (sum(gb) > 0) gb / sum(gb) else 0) %>%
+  ungroup()
+print(types %>% arrange(panel, desc(files)) %>% select(any_of(if (between_mode) "side"), outcome, type, files, gb, files_share, gb_share),
+      n = Inf)
+
+# Each folder keeps its own bar colour (the folder name is in every row title).
+side_fill <- if (between_mode) setNames(series[seq_along(between_labels)], between_labels) else NULL
+type_bars <- function(d, value, label, title, subtitle, fill) {
+  ggplot(d, aes(x = .data[[value]], y = type)) +
+    geom_col(width = 0.6, fill = fill) +
+    geom_text(aes(label = .data[[label]]), hjust = -0.1, colour = ink, size = 3) +
+    scale_x_continuous(labels = percent, limits = c(0, 1), expand = expansion(mult = c(0, 0.45))) +
+    coord_cartesian(clip = "off") +
+    labs(title = title, subtitle = subtitle, x = NULL, y = NULL) +
+    theme_plan +
+    theme(plot.title.position = "plot", plot.title = element_text(colour = ink, face = "bold", size = 11),
+          plot.subtitle = element_text(colour = muted, size = 9))
+}
+type_rows <- lapply(split(types, types$panel, drop = TRUE), function(d) {
+  d <- d %>% mutate(type = factor(type, levels = type[order(files, gb)]),
+                    files_label = sprintf("%s (%s)", fmt_pct(files_share), fmt_files(files)),
+                    gb_label    = sprintf("%s (%s)", fmt_pct(gb_share), fmt_size(gb)))
+  fill <- if (between_mode) side_fill[[as.character(d$side[1])]] else series[1]
+  list(type_bars(d, "files_share", "files_label", as.character(d$panel[1]), "Share of its files", fill),
+       type_bars(d, "gb_share", "gb_label", NULL, "Share of its space", fill))
+})
+n_types <- sapply(split(types, types$panel, drop = TRUE), nrow)
+p_types <- wrap_plots(unlist(type_rows, recursive = FALSE), ncol = 2, byrow = TRUE, heights = n_types + 1.5) +
+  plot_annotation(
+    title = "File types: what moves and what stays",
+    subtitle = sprintf("One row per %soutcome: which file types its files and its space are made of",
+                       if (between_mode) "folder and " else ""),
+    caption = paste0("pipeline note = ", paste(pipeline_names, collapse = ", "), ". ", basename(plan_path)),
+    theme = theme_plan
+  )
+print(p_types)
+export_plot(p_types, "quarantine_file_types", width = 13,
+            height = min(49, 1.2 + 0.22 * sum(n_types) + 0.75 * length(n_types)))
+write_csv(types %>% select(any_of(if (between_mode) "side"), outcome, type, files, gb, files_share, gb_share),
+          file.path(output_folder, "quarantine_file_types.csv"))
+
+# ---- 6. The files themselves, per outcome and file type (interactive table) ------
+# One group per (folder +) outcome + file type, as in section 5: click it to see
+# its files, sort and filter any column, or search them all. A moved file shows
+# the copy that is kept. Re-reads the plan and the raw listing, keeping the
+# table_cap largest files per group; each group's title counts all of them.
+# Files outside the plan are those of the listing whose md5 isn't in the plan
+# (a plan holds every copy of the groups it covers).
+
+group_cols <- c("side", "outcome", "type")
+keep_largest <- function(x) {
+  x %>% group_by(across(all_of(group_cols))) %>% slice_max(size_bytes, n = table_cap, with_ties = FALSE) %>% ungroup()
+}
+outcome_of <- function(action) recode(action, MOVE = share_levels[1], KEEP = share_levels[2], SKIP = share_levels[3])
+
+cat(sprintf("Reading %s (up to %s files per group) ...\n", basename(plan_path), fmt_files(table_cap)))
+table_rows <- read_csv_chunked(
+  plan_path,
+  DataFrameCallback$new(function(x, pos) {
+    x %>% transmute(side = if (between_mode) plan_side(original_path) else NA_character_,
+                    outcome = outcome_of(action), type = file_type(original_path),
+                    size_bytes = coalesce(size_bytes, 0), modified, md5, reason, detail,
+                    keeper_path = ifelse(action == "MOVE", keeper_path, ""), original_path) %>%
+      keep_largest()
+  }),
+  chunk_size = chunk_rows, na = character(),
+  col_types = cols_only(action = col_character(), reason = col_character(), detail = col_character(),
+                        md5 = col_character(), size_bytes = col_double(), modified = col_character(),
+                        original_path = col_character(), keeper_path = col_character())
+) %>% keep_largest()
+table_totals <- plan %>%
+  group_by(side, outcome = outcome_of(action), type) %>%
+  summarise(n = n(), gb = sum(size_bytes) / 2^30, .groups = "drop")
+
+if (!is.na(raw_path) && file.exists(raw_path)) {
+  cat(sprintf("Reading %s for the files outside the plan ...\n", basename(raw_path)))
+  plan_md5  <- unique(plan$md5[plan$md5 != ""])
+  raw_parts <- list()
+  raw_rows  <- read_csv_chunked(
+    raw_path,
+    DataFrameCallback$new(function(x, pos) {
+      rows <- x %>%
+        filter(md5 == "" | !md5 %in% plan_md5) %>%
+        transmute(side = if (between_mode) plan_side(path) else NA_character_,
+                  outcome = share_levels[4], type = file_type(path),
+                  size_bytes = coalesce(suppressWarnings(as.numeric(size_gb)), 0) * 2^30,
+                  modified = mtime, md5, reason = "", detail = "", keeper_path = "", original_path = path)
+      raw_parts[[length(raw_parts) + 1]] <<- rows %>%
+        group_by(across(all_of(group_cols))) %>% summarise(n = n(), gb = sum(size_bytes) / 2^30, .groups = "drop")
+      keep_largest(rows)
+    }),
+    chunk_size = chunk_rows, na = character(),
+    col_types = cols_only(path = col_character(), mtime = col_character(), md5 = col_character(),
+                          size_gb = col_character())
+  ) %>% keep_largest()
+  table_rows   <- bind_rows(table_rows, raw_rows)
+  table_totals <- bind_rows(table_totals, bind_rows(raw_parts) %>%
+    group_by(across(all_of(group_cols))) %>% summarise(n = sum(n), gb = sum(gb), .groups = "drop"))
+}
+
+# Groups in the order of section 5 (folder, then outcome), the most files first.
+table_totals <- table_totals %>%
+  mutate(outcome = factor(outcome, levels = share_levels),
+         group = sprintf("%s%s \u00b7 %s: %s file(s), %s%s",
+                         if (between_mode) paste0(side, " \u00b7 ") else "", outcome, type, fmt_files(n), fmt_size(gb),
+                         ifelse(n > table_cap, sprintf(" (the %s largest shown)", fmt_files(table_cap)), ""))) %>%
+  arrange(side, outcome, desc(n))
+print(table_totals %>% select(any_of(if (between_mode) "side"), outcome, type, n, gb), n = Inf)
+
+files_rows <- table_rows %>%
+  mutate(outcome = factor(outcome, levels = share_levels)) %>%
+  inner_join(table_totals %>% select(all_of(group_cols), group), by = group_cols) %>%
+  mutate(group = factor(group, levels = table_totals$group)) %>%
+  arrange(group, desc(size_bytes)) %>%
+  transmute(group, file = sub("^.*\\\\", "", original_path), folder = rel_dir(original_path),
+            size_mb = size_bytes / 2^20, modified, reason, detail, keeper_path, md5, original_path)
+t_files <- files_table(
+  files_rows,
+  title    = "Files per outcome and file type",
+  subtitle = sprintf(paste0("Click a group to see its files; sort or filter any column, or search them all. ",
+                            "\"Kept copy\": where the copy of a moved file stays. %s\n%s"),
+                     keeper_rule(), basename(plan_path)),
+  group_name = if (between_mode) "Folder \u00b7 outcome \u00b7 file type" else "Outcome \u00b7 file type"
+)
+print(t_files)
+export_table(t_files, "quarantine_files")
