@@ -263,6 +263,11 @@ if (between_mode) {
               settings$between[1], settings$between[2]))
 }
 
+# The outcomes every section uses (plots, table, isolate), in this order.
+share_levels <- c("Moved to duplicates", "Stays: keeper (one per group)", "Stays: skipped duplicate",
+                  if (between_mode) "Stays: no copy in the other folder" else "Stays: unique file (no duplicate)")
+outcome_of <- function(action) recode(action, MOVE = share_levels[1], KEEP = share_levels[2], SKIP = share_levels[3])
+
 # Folder of a path, relative to the root (file name dropped).
 rel_dir <- function(paths) {
   rel <- substring(paths, prefix_len)
@@ -319,8 +324,6 @@ by_action <- plan %>%
 print(by_action)
 print(plan %>% filter(action == "SKIP") %>% count(reason, sort = TRUE, name = "files"))
 
-share_levels <- c("Moved to duplicates", "Stays: keeper (one per group)", "Stays: skipped duplicate",
-                  if (between_mode) "Stays: no copy in the other folder" else "Stays: unique file (no duplicate)")
 share <- by_action %>%
   mutate(category = recode(action, MOVE = share_levels[1], KEEP = share_levels[2], SKIP = share_levels[3])) %>%
   select(category, files, gb)
@@ -576,7 +579,6 @@ group_cols <- c("side", "outcome", "type")
 keep_largest <- function(x) {
   x %>% group_by(across(all_of(group_cols))) %>% slice_max(size_bytes, n = table_cap, with_ties = FALSE) %>% ungroup()
 }
-outcome_of <- function(action) recode(action, MOVE = share_levels[1], KEEP = share_levels[2], SKIP = share_levels[3])
 
 cat(sprintf("Reading %s (up to %s files per group) ...\n", basename(plan_path), fmt_files(table_cap)))
 table_rows <- read_csv_chunked(
@@ -649,3 +651,139 @@ t_files <- files_table(
 )
 print(t_files)
 export_table(t_files, "quarantine_files")
+
+# ---- 7. Files to isolate with archive (input for archive_old_files_V2.py) ---------
+# Writes the rows of the raw listing chosen by `isolate` (below) to
+# <output_folder>\isolate_raw.csv - unchanged, as text, so it is a valid raw
+# listing - and prints the archive commands that move exactly those files to
+# <root>\move_to_archive (with notes, md5 verify and undo). Nothing is moved
+# here: run the commands, and review the archive plan before its execute.
+# Pipeline notes are never selected: archive moves them only along with a
+# folder it empties.
+#
+# isolate: which files, chosen with the words of the section 6 table.
+# NULL = this section does nothing.
+# A selection is a list of filters, each optional (left out = any value):
+#   side     a between folder, as in the table ("2023_fromPdrive"; between mode only)
+#   outcome  part of an outcome: "moved", "keeper", "skipped", "no copy", "unique"
+#   types    file types as in the table: ".zip", "(no extension)", ...
+#   reasons  the table's Reason column: "BELOW_MIN_SIZE", "EXCLUDED_PATTERN", ...
+#            ("" = rows without a reason, e.g. every file outside the plan)
+# How filters combine:
+#   - several values in ONE filter       -> OR:  types = c(".zip", ".fcs") = .zip OR .fcs
+#   - different filters in ONE selection -> AND: side AND outcome AND types AND reasons
+#   - several selections (a list of them) -> OR:  a file is picked if it matches ANY selection
+# The selections and their combination are printed before anything is written.
+# e.g. one selection: the .zip files of 2023_fromPdrive that have no copy in 2023
+#   isolate <- list(side = "2023_fromPdrive", outcome = "no copy", types = ".zip")
+# e.g. two selections: (those .zip files) OR (any skipped file below the minimum size)
+#   isolate <- list(list(side = "2023_fromPdrive", outcome = "no copy", types = ".zip"),
+#                   list(outcome = "skipped", reasons = "BELOW_MIN_SIZE"))
+
+isolate <- NULL
+
+if (is.null(isolate)) {
+  cat("isolate is NULL: nothing to select.\n")
+} else {
+  if (is.na(raw_path) || !file.exists(raw_path)) stop(sprintf("isolate needs the raw listing, not found: %s", raw_path))
+  filter_names <- c("side", "outcome", "types", "reasons")
+  # One selection (a list of named filters) or several (an unnamed list of such lists).
+  selections <- if (!is.null(names(isolate))) list(isolate) else isolate
+  if (length(selections) == 0) stop("isolate is empty: give one selection, a list of them, or NULL.")
+  pick <- function(given, choices, what, n) {  # case-insensitive; outcome by part of its name
+    if (is.null(given)) return(choices)
+    unique(unlist(lapply(tolower(given), function(g) {
+      h <- if (what == "outcome") choices[grepl(g, tolower(choices), fixed = TRUE)] else choices[tolower(choices) == g]
+      if (length(h) == 0) {
+        stop(sprintf("isolate selection %d: %s '%s' matches none of: %s", n, what, g,
+                     paste(sprintf("'%s'", choices), collapse = ", ")))
+      }
+      h
+    })))
+  }
+  selections <- lapply(seq_along(selections), function(n) {
+    s <- selections[[n]]
+    unknown <- setdiff(names(s), filter_names)
+    if (is.null(names(s)) || length(unknown) > 0) {
+      stop(sprintf("isolate selection %d: unknown filter(s) %s; use %s.", n,
+                   paste(sprintf("'%s'", unknown), collapse = ", "), paste(filter_names, collapse = ", ")))
+    }
+    if (!is.null(s$side) && !between_mode) stop(sprintf("isolate selection %d: side needs between_folders (Setup).", n))
+    list(sides    = if (between_mode) pick(s$side, between_labels, "side", n) else NA_character_,
+         outcomes = pick(s$outcome, share_levels, "outcome", n),
+         types    = s$types, reasons = s$reasons,
+         text     = paste(c(
+           if (between_mode) sprintf("folder %s", paste(if (is.null(s$side)) "any" else s$side, collapse = " OR ")),
+           sprintf("outcome %s", if (is.null(s$outcome)) "any" else paste(pick(s$outcome, share_levels, "outcome", n), collapse = " OR ")),
+           sprintf("type %s", if (is.null(s$types)) "any" else paste(s$types, collapse = " OR ")),
+           sprintf("reason %s", if (is.null(s$reasons)) "any" else paste(sprintf("'%s'", s$reasons), collapse = " OR "))),
+           collapse = "  AND  "))
+  })
+  # A file matches a selection if it passes all of its filters (AND), and is
+  # picked if it matches any selection (OR).
+  match_one <- function(s, side, outcome, type, reason) {
+    (if (between_mode) side %in% s$sides else TRUE) & outcome %in% s$outcomes &
+      (is.null(s$types) | tolower(type) %in% tolower(s$types)) &
+      (is.null(s$reasons) | reason %in% s$reasons)
+  }
+  matches <- function(side, outcome, type, reason) {
+    Reduce(`|`, lapply(selections, match_one, side = side, outcome = outcome, type = type, reason = reason)) &
+      type != "pipeline note"
+  }
+  cat("Selecting the files that match", if (length(selections) > 1) "ANY of these selections (OR):\n" else "this selection:\n")
+  for (n in seq_along(selections)) cat(sprintf("  %d. %s\n", n, selections[[n]]$text))
+
+  # Plan rows: chosen by path. Rows outside the plan: by md5 (not in the plan).
+  sel_plan <- read_csv_chunked(
+    plan_path,
+    DataFrameCallback$new(function(x, pos) {
+      side <- if (between_mode) plan_side(x$original_path) else NA_character_
+      keep <- matches(side, outcome_of(x$action), file_type(x$original_path), x$reason)
+      tibble(key = tolower(x$original_path[keep]), action = x$action[keep])
+    }),
+    chunk_size = chunk_rows, na = character(),
+    col_types = cols_only(action = col_character(), reason = col_character(), original_path = col_character())
+  )
+  plan_md5 <- unique(plan$md5[plan$md5 != ""])
+  isolate_path <- file.path(output_folder, "isolate_raw.csv")
+  if (file.exists(isolate_path)) file.remove(isolate_path)
+  written <- 0; written_gb <- 0; found_plan <- 0
+  read_csv_chunked(
+    raw_path,
+    SideEffectChunkCallback$new(function(x, pos) {
+      in_plan <- x$md5 != "" & x$md5 %in% plan_md5
+      side    <- if (between_mode) plan_side(x$path) else NA_character_
+      chosen  <- ifelse(in_plan, tolower(x$path) %in% sel_plan$key,
+                        matches(side, share_levels[4], file_type(x$path), ""))
+      found_plan <<- found_plan + sum(chosen & in_plan)
+      written    <<- written + sum(chosen)
+      written_gb <<- written_gb + sum(suppressWarnings(as.numeric(x$size_gb[chosen])), na.rm = TRUE)
+      if (pos == 1 || any(chosen)) write_csv(x[chosen, ], isolate_path, append = pos > 1, na = "")
+    }),
+    chunk_size = chunk_rows, col_types = cols(.default = col_character()), na = character()
+  )
+  cat(sprintf("Selected: %s file(s), %s -> %s\n", fmt_files(written), fmt_size(written_gb), isolate_path))
+  if (found_plan < nrow(sel_plan)) {
+    warning(sprintf("%s selected plan row(s) are not in the raw listing (a listing of another scan?); they're left out.",
+                    fmt_files(nrow(sel_plan) - found_plan)))
+  }
+  if (any(sel_plan$action == "KEEP")) {
+    warning(sprintf(paste0("%s selected file(s) are keepers: archiving them removes the copy this quarantine plan ",
+                           "keeps, so its execute would skip those groups (KEEPER_MISSING)."),
+                    fmt_files(sum(sel_plan$action == "KEEP"))))
+  }
+  if (written > 0) {
+    win <- function(p) normalizePath(p, winslash = "\\", mustWork = FALSE)
+    archive_out <- win(file.path(output_folder, "isolate_archive"))
+    cat(paste0(
+      "\nNext, in the Digital-Diogenes folder (set the label; review the plan before execute):\n",
+      sprintf("  python archive_old_files_V2.py plan --root \"%s\" --output \"%s\" --raw-csv \"%s\" --before 2100-01-01 --categories all --archive-label <LABEL>\n",
+              root, archive_out, win(isolate_path)),
+      sprintf("  python archive_old_files_V2.py execute --plan \"%s\\archive_plan_<timestamp>.csv\"\n", archive_out),
+      "The archive plan lists the folders of these files as FOLDER_EMPTIED (it only sees this selection);\n",
+      "execute checks each folder and keeps every one that still holds other files (FOLDER_KEPT).\n"
+    ))
+  } else {
+    cat("Nothing matched: check the filters against the groups of the section 6 table.\n")
+  }
+}
