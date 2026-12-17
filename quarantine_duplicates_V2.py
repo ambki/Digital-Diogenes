@@ -307,6 +307,36 @@ def iter_groups(duplicates_csv: str | Path) -> Iterator[pd.DataFrame]:
         yield _checked(carry.reset_index(drop=True))
 
 
+def _folder_prefix(folder: str) -> str:
+    return os.path.normcase(os.path.abspath(folder)).rstrip("\\/") + os.sep
+
+
+def plan_groups(args: argparse.Namespace) -> Iterator[tuple[pd.DataFrame, int]]:
+    """
+    The groups `plan` works on, as (block, rows read from the CSV) - the
+    count keeps the progress bars right when rows are left out.
+
+    Normally every group of the duplicates CSV. With --between FOLDER1
+    FOLDER2, only the groups with copies in both folders, and only their
+    rows in those two folders: files elsewhere under --root, and duplicates
+    within one of the two folders only, aren't part of the plan. Which side
+    keeps a file is decided by the usual rules (--prefer-remove, --keeper).
+    """
+    between = getattr(args, "between", None)
+    if between:
+        first, second = (_folder_prefix(f) for f in between)
+    for block in iter_groups(args.duplicates_csv):
+        read = len(block)
+        if between:
+            keys = block["path"].map(lambda p: os.path.normcase(os.path.abspath(p)))
+            in_first = keys.str.startswith(first)
+            in_second = keys.str.startswith(second)
+            md5s = block["md5"]
+            both = set(md5s[in_first]) & set(md5s[in_second])
+            block = block[(in_first | in_second) & md5s.isin(both)].reset_index(drop=True)
+        yield block, read
+
+
 # --------------------------------------------------------------------------
 # Keepers: which copy of each group stays in place (plan --keeper)
 # --------------------------------------------------------------------------
@@ -348,6 +378,8 @@ def _links_folders(args: argparse.Namespace, copies: int, size_bytes: str) -> st
 def _groups(block: pd.DataFrame) -> Iterator[tuple[int, int]]:
     """(start, end) row range of every md5 group in a block of whole groups."""
     md5s = block["md5"].to_numpy()
+    if len(md5s) == 0:
+        return iter(())
     starts = np.flatnonzero(np.r_[True, md5s[1:] != md5s[:-1]])
     ends = np.r_[starts[1:], len(md5s)]
     return zip(starts.tolist(), ends.tolist())
@@ -365,18 +397,18 @@ class Keepers:
         self.removable: Callable[[str], str | None] = lambda path: None
         self.remove_matched: Counter = Counter()
 
-    def pool(self, start: int, end: int, matched: list | None) -> tuple[list[int], bool]:
+    def pool(self, start: int, end: int, matched: list | None) -> tuple[list[int], str]:
         """
-        The copies the keeper is chosen from, and whether --prefer-remove
-        restricted them: the copies outside the --prefer-remove folders, if
-        the group has copies both outside and inside them.
+        The copies the keeper is chosen from, and a note for the keeper's
+        detail ("" if all of them): with --prefer-remove, the copies outside
+        its folders, if the group has copies both outside and inside them.
         """
-        everything = list(range(start, end))
+        pool = list(range(start, end))
         if matched:
-            outside = [i for i in everything if matched[i] is None]
-            if 0 < len(outside) < len(everything):
-                return outside, True
-        return everything, False
+            outside = [i for i in pool if matched[i] is None]
+            if 0 < len(outside) < len(pool):
+                return outside, " outside the --prefer-remove folders"
+        return pool, ""
 
 
 class FolderFiles:
@@ -442,17 +474,18 @@ def choose_keepers(args: argparse.Namespace, duplicates_dir: str) -> Keepers:
     folder_rule = args.keeper == "folder"
     duplicates_prefix = os.path.normcase(duplicates_dir) + os.sep
     keepers = Keepers()
-    if args.prefer_remove:
-        keepers.removable = build_exclude_matcher(args.prefer_remove)
+    removable = args.prefer_remove or []
+    if removable:
+        keepers.removable = build_exclude_matcher(removable)
     folder_files = FolderFiles()
 
     with tqdm(total=count_rows(args.duplicates_csv), desc="Choosing keepers", unit="file") as progress:
-        for block in iter_groups(args.duplicates_csv):
+        for block, read in plan_groups(args):
             fulls = [os.path.abspath(p) for p in block["path"]]
             md5s = block["md5"].tolist()
             sizes = block["size_bytes"].tolist()
             ages = [_age(m, step) for m in block["mtime"]]
-            matched = [keepers.removable(p) for p in fulls] if args.prefer_remove else None
+            matched = [keepers.removable(p) for p in fulls] if removable else None
             if matched:
                 keepers.remove_matched.update(m for m in matched if m)
             link_folders: list[int] = []
@@ -460,13 +493,12 @@ def choose_keepers(args: argparse.Namespace, duplicates_dir: str) -> Keepers:
             link_ages: list[float] = []
             for start, end in _groups(block):
                 md5 = md5s[start]
-                pool, restricted = keepers.pool(start, end, matched)
-                if restricted:
+                pool, where = keepers.pool(start, end, matched)
+                if "--prefer-remove" in where:
                     keepers.stats["groups_prefer_remove"] += 1
                 best = min(pool, key=lambda i: (ages[i], fulls[i]))
                 tied = sum(1 for i in pool if ages[i] == ages[best])
                 keepers.path[md5] = fulls[best]
-                where = " outside the --prefer-remove folders" if restricted else ""
                 keepers.detail[md5] = (
                     f"oldest copy{where}" if tied == 1
                     else f"oldest copy{where} ({tie_note} as {tied - 1} other(s); alphabetically first)"
@@ -484,11 +516,11 @@ def choose_keepers(args: argparse.Namespace, duplicates_dir: str) -> Keepers:
                         link_tokens.append(token)
                         link_ages.append(ages[i])
             folder_files.add(link_folders, link_tokens, link_ages)
-            progress.update(len(block))
+            progress.update(read)
 
     if folder_rule:
         folder_files.finish()
-        apply_folder_rule(args, keepers, folder_files, step, duplicates_prefix)
+        apply_folder_rule(args, keepers, folder_files, step, duplicates_prefix, removable)
     return keepers
 
 
@@ -526,7 +558,7 @@ def _folder_decision(keys: list[int], paths: dict[int, str], folder_files: Folde
 
 def apply_folder_rule(
     args: argparse.Namespace, keepers: Keepers, folder_files: FolderFiles,
-    step: float | None, duplicates_prefix: str,
+    step: float | None, duplicates_prefix: str, removable: list[str],
 ) -> None:
     """
     --keeper folder: folders that share files keep them together.
@@ -542,19 +574,20 @@ def apply_folder_rule(
     """
     decisions: dict[tuple[int, ...], tuple[int | None, str, int]] = {}
     with tqdm(total=count_rows(args.duplicates_csv), desc="Applying the folder rule", unit="file") as progress:
-        for block in iter_groups(args.duplicates_csv):
+        for block, read in plan_groups(args):
             fulls = [os.path.abspath(p) for p in block["path"]]
             md5s = block["md5"].tolist()
             sizes = block["size_bytes"].tolist()
             mtimes = block["mtime"].tolist()
+            progress.update(read)
             for start, end in _groups(block):
                 if _links_folders(args, end - start, sizes[start]):
                     continue
                 matched = None
-                if args.prefer_remove:
+                if removable:
                     # Indexed like the block; only this group's entries are read.
                     matched = [None] * start + [keepers.removable(fulls[i]) for i in range(start, end)]
-                pool, restricted = keepers.pool(start, end, matched)
+                pool, where = keepers.pool(start, end, matched)
                 in_folder: dict[int, list[int]] = {}
                 paths: dict[int, str] = {}
                 for i in pool:
@@ -571,7 +604,6 @@ def apply_folder_rule(
                     decisions[keys] = _folder_decision(list(keys), paths, folder_files)
                 winner, how, containers = decisions[keys]
                 md5 = md5s[start]
-                where = " outside the --prefer-remove folders" if restricted else ""
                 if winner is None:
                     keepers.stats["folder_no_container"] += 1
                     keepers.detail[md5] = (
@@ -592,7 +624,6 @@ def apply_folder_rule(
                     "alphabetical": f"folder rule: of {containers} folders{where} holding all shared files "
                                     "(equally old), the alphabetically first",
                 }[how]
-            progress.update(len(block))
 
 
 # --------------------------------------------------------------------------
@@ -805,6 +836,22 @@ def run_preflight(
     df["action"], df["reason"], df["detail"] = action, reason, detail
 
 
+def check_between(folders: list[str], root_abs: str, duplicates_dir: str) -> None:
+    """--between FOLDER1 FOLDER2: two existing, separate subfolders of --root."""
+    first, second = (os.path.abspath(f) for f in folders)
+    for folder in (first, second):
+        if not relative_to_root(folder, root_abs):
+            raise SystemExit(f"ERROR: --between folder '{folder}' must be a subfolder of --root '{root_abs}'.")
+        if _is_under(folder, duplicates_dir):
+            raise SystemExit(f"ERROR: --between folder '{folder}' is inside the duplicates folder.")
+        if not os.path.isdir(to_long_path(folder)):
+            raise SystemExit(f"ERROR: --between folder '{folder}' does not exist or is not a folder.")
+    if _is_under(first, second) or _is_under(second, first):
+        raise SystemExit(
+            f"ERROR: --between folders '{first}' and '{second}' must be separate (neither inside the other)."
+        )
+
+
 def cmd_plan(args: argparse.Namespace) -> None:
     root_abs = os.path.abspath(args.root)
     if not os.path.isdir(to_long_path(root_abs)):
@@ -815,6 +862,14 @@ def cmd_plan(args: argparse.Namespace) -> None:
     if args.summary_csv:
         print("Note: --summary-csv is no longer needed and is ignored; keepers are chosen with --keeper.")
     check_exclude_patterns(args.prefer_remove, root_abs, "--prefer-remove")
+    if args.between:
+        check_between(args.between, root_abs, duplicates_dir)
+        print(
+            f"--between: only groups with copies in both '{args.between[0]}' and '{args.between[1]}'; "
+            "everything else is left out of the plan. "
+            + ("Which side keeps a file: --prefer-remove, then --keeper." if args.prefer_remove else
+               "No --prefer-remove: --keeper decides, so files can move out of either folder.")
+        )
     print(
         f"Keeper rule: --keeper {args.keeper}, --mtime-precision {args.mtime_precision}"
         + (f", --folder-max-copies {args.folder_max_copies}, --folder-min-size {args.folder_min_size} bytes"
@@ -832,6 +887,9 @@ def cmd_plan(args: argparse.Namespace) -> None:
     move_bytes = 0
     skipped: Counter = Counter()
     excluded: Counter = Counter()
+    # --between: per folder, keepers and files to move.
+    sides = [_folder_prefix(f) for f in args.between] if args.between else []
+    side_keepers, side_moves = [0, 0], [0, 0]
     if args.no_preflight:
         print("Pre-flight checks skipped (--no-preflight); execute still checks every file before moving it.")
     elif not ctx.duplicates_dir_exists:
@@ -841,13 +899,17 @@ def cmd_plan(args: argparse.Namespace) -> None:
     with open(partial_path, "w", newline="", encoding="utf-8") as handle, \
             ThreadPoolExecutor(max_workers=args.workers) as executor, \
             tqdm(total=count_rows(args.duplicates_csv), desc=desc, unit="file") as progress:
-        for block in iter_groups(args.duplicates_csv):
+        for block, read in plan_groups(args):
+            if block.empty:
+                progress.update(read)
+                continue
             df = build_block(block, ctx)
             del block
             if args.no_preflight:
                 progress.update(len(df))
             else:
                 run_preflight(df, ctx, executor, progress)
+            progress.update(read - len(df))
             df.to_csv(handle, columns=PLAN_COLUMNS, header=total_rows == 0, index=False)
 
             is_move = df["action"] == "MOVE"
@@ -857,10 +919,23 @@ def cmd_plan(args: argparse.Namespace) -> None:
             long_paths += int((is_move & df["long_path"]).sum())
             skipped.update(df.loc[df["action"] == "SKIP", "reason"])
             excluded.update(df.loc[df["reason"] == "EXCLUDED_PATTERN", "detail"].str.removeprefix("pattern "))
+            if sides:
+                keys = df["original_path"].map(os.path.normcase)
+                for n, prefix in enumerate(sides):
+                    in_side = keys.str.startswith(prefix)
+                    side_keepers[n] += int((in_side & (df["role"] == "keeper")).sum())
+                    side_moves[n] += int((in_side & is_move).sum())
             total_rows += len(df)
             progress.set_postfix(to_move=moves, refresh=False)
             del df
             gc.collect()
+    if total_rows == 0:
+        partial_path.unlink()
+        raise SystemExit(
+            "ERROR: no duplicate groups to plan"
+            + (" with copies in both --between folders." if args.between else ".")
+            + " No plan was written."
+        )
     partial_path.replace(plan_path)
 
     settings = {
@@ -874,6 +949,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
         "keeper": args.keeper,
         "mtime_precision": args.mtime_precision,
         "prefer_remove": args.prefer_remove or [],
+        "between": [os.path.abspath(f) for f in args.between] if args.between else None,
         "folder_max_copies": args.folder_max_copies if args.keeper == "folder" else None,
         "folder_min_size_bytes": args.folder_min_size if args.keeper == "folder" else None,
         "keeper_stats": dict(keepers.stats),
@@ -893,6 +969,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
     )
     if skipped:
         print("Skipped: " + " | ".join(f"{reason} {count}" for reason, count in skipped.most_common()))
+    for n, folder in enumerate(args.between or []):
+        print(f"--between '{folder}': keepers {side_keepers[n]} | files to move {side_moves[n]}")
     if args.keeper == "folder":
         s = keepers.stats
         print(
@@ -1555,6 +1633,16 @@ def parse_args() -> argparse.Namespace:
             "outside them, the keeper is chosen there (by --keeper) and every copy inside them moves. If all "
             "copies are inside, --keeper chooses among them. Overrides --keeper; --exclude still wins for a "
             "copy matching both."
+        ),
+    )
+    plan.add_argument(
+        "--between", nargs=2, metavar=("FOLDER1", "FOLDER2"),
+        help=(
+            "Plan only the duplicates between two subfolders of --root: the groups with copies in both, "
+            "and only their copies in those two folders (the order doesn't matter). Files elsewhere under "
+            "--root, and duplicates within only one of the two folders, are left out of the plan. Which "
+            "side keeps a file is decided as usual: to clean one folder, add --prefer-remove with it "
+            "(and --exclude with the other to never touch it). Uses the duplicates CSV of the whole root."
         ),
     )
     plan.add_argument(

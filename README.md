@@ -868,6 +868,66 @@ file.
   Also always excluded: `desktop.ini`, `thumbs.db` and anything under a
   `.git` folder.
 
+### Between two subfolders (`--between`)
+
+`--between FOLDER1 FOLDER2` limits the plan to the duplicates between two
+subfolders of `--root`. It uses the duplicates CSV of the whole root, so no
+new scan is needed. The order of the two folders doesn't matter:
+
+| Files | In the plan? |
+|---|---|
+| Groups with copies in both folders | yes, with only their copies in those two folders |
+| Duplicates within only one of the two folders | no |
+| Copies elsewhere under `--root` | no, untouched |
+
+`--between` doesn't decide which side keeps a file; the usual rules do
+(`--prefer-remove`, then `--keeper`). To remove `B`'s copies of `A`'s
+files:
+
+```powershell
+python quarantine_duplicates_V2.py plan `
+    --duplicates-csv "C:\reports\t_drive_folder_duplicates.csv" `
+    --root   "T:\" `
+    --output "C:\reports\quarantine_A_B" `
+    --between "T:\A" "T:\B" `
+    --prefer-remove "T:\B"
+```
+
+| Options | Result |
+|---|---|
+| `--between A B --prefer-remove B` | every group has a copy in `A`, so the keeper is always in `A` and **every** copy in `B` moves, even an older one. `A`'s own extra copies of those files move too (one stays) |
+| ... `--exclude A` added | the same, but nothing in `A` ever moves: `A`'s extra copies stay (`SKIP`, `EXCLUDED_PATTERN`) |
+| `--between A B` alone | no preferred side: `--keeper` decides, so files can move out of **either** folder |
+
+The first two rows only differ when `A` holds the same file more than once.
+For example, with one file in three copies:
+
+| Copy | `--prefer-remove B` | `--prefer-remove B --exclude A` |
+|---|---|---|
+| `T:\A\2023\scan.tif` (oldest) | stays (keeper) | stays (keeper) |
+| `T:\A\copy\scan.tif` | **moves**: also a duplicate in the plan | **stays**: nothing in `A` moves |
+| `T:\B\scan.tif` | moves | moves |
+
+If `A` has at most one copy of each shared file, both give the same plan.
+
+The plan summary shows, per folder, how many keepers it has and how many
+files would move out of it, so a missing `--prefer-remove` is easy to spot:
+
+```
+--between 'T:\A': keepers 1830 | files to move 0
+--between 'T:\B': keepers 0 | files to move 2112
+```
+
+Both folders must exist under `--root`, and neither may be inside the
+other. Subfolders count as part of each: `T:\B\x\file` is in `B`. The other
+filters still apply (`--min-size`, `--exclude`, the pipeline's own files),
+and `--prefer-remove` patterns inside `A` (e.g. `T:\A\old`) also choose
+which of `A`'s copies is the keeper. If no group has copies in both
+folders, no plan is written. The settings file records both folders.
+
+This is not duplicates_check_V2.py's `between` mode (origin vs.
+destination, usually a backup): that output can't be planned, see *Inputs*.
+
 ### Requirements
 
 - Python 3.10+
@@ -958,6 +1018,18 @@ python quarantine_duplicates_V2.py plan `
     --no-preflight `
     --workers 8 `
     --io-timeout 10
+```
+
+To plan only the duplicates between two subfolders, add `--between`,
+usually with `--prefer-remove` naming the folder to clean:
+
+```powershell
+python quarantine_duplicates_V2.py plan `
+    --duplicates-csv "C:\reports\duplicates_analysis\duplicates_report_folder_duplicates.csv" `
+    --root   "R:\" `
+    --output "C:\reports\quarantine_A_B" `
+    --between "R:\A" "R:\B" `
+    --prefer-remove "R:\B"
 ```
 
 And the other commands with all their options:
@@ -1296,6 +1368,7 @@ round it.
 | | `--folder-max-copies` | `--keeper folder` only: groups with more copies than this don't link folders and keep their oldest copy. At least 2. Default: 20. |
 | | `--folder-min-size` | `--keeper folder` only: files smaller than this (`500KB`, `1MB`, or bytes) don't link folders and keep their oldest copy. Default: 1KB. |
 | | `--prefer-remove` | Folders or wildcard patterns (as in `--exclude`) whose copies always move when a copy outside them exists. Overrides `--keeper`. See *Choosing the keeper*. |
+| | `--between FOLDER1 FOLDER2` | Plan only the duplicates between two subfolders of `--root` (order doesn't matter); everything else is left out. Which side keeps a file: `--prefer-remove`, then `--keeper`. See *Between two subfolders*. |
 | | `--summary-csv` | No longer needed; accepted and ignored. |
 | | `--root` | The scanned folder (`--folder` of duplicates_check_V2.py). `duplicates` is created directly under it. Required. |
 | | `--output` | Folder for the plan and, later, all reports. Can't be inside `<root>\duplicates`. Required. |
