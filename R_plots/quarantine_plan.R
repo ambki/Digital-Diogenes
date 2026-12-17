@@ -123,6 +123,7 @@ hbar <- function(data, x, y, labels, title, axis_labels = label_comma(), y_title
     labs(title = title, x = NULL, y = y_title) + theme_plan
 }
 
+dir.create(output_folder, showWarnings = FALSE, recursive = TRUE)
 settings   <- fromJSON(sub("\\.csv$", "_settings.json", plan_path))
 root       <- settings$root
 prefix_len <- nchar(root) + 2  # root + "\"
