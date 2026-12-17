@@ -12,11 +12,15 @@
 # plan`, with its move_plan_<timestamp>_settings.json next to it (for the
 # volume root). Section 1 also uses duplicates_check_V2.py's "<stem>_raw.csv"
 # of the same scan, to put the plan in proportion to the whole volume.
+# For a plan made with `--between FOLDER1 FOLDER2`, set between_folders to
+# the same two folders: Setup then writes a raw listing of only those two
+# folders (<raw stem>_between_raw.csv in output_folder) and section 1 puts the
+# plan in proportion to them instead of the whole volume.
 #
-# Memory: a plan for a large volume is several GB (Volume B: ~4 GB, ~6M rows), so it
+# Memory: a plan for a large volume is several GB (e.g. ~4 GB, ~6M rows), so it
 # is never loaded whole - it's read in chunks and each chunk is reduced to a
 # few small columns (paths are replaced by their top folder) before the next
-# one is read. Peak ~1.3 GB for Volume B.
+# one is read. Peak ~1.3 GB for such a plan.
 #
 # Install once: install.packages(c("readr", "dplyr", "tidyr", "ggplot2", "scales", "forcats", "patchwork", "jsonlite"))
 
@@ -31,20 +35,16 @@ library(forcats)
 library(patchwork)
 library(jsonlite)
 
-# Configuration. Same pattern as storage_report_by_year.R: the block for the
-# volume you want goes last (later assignments win).
+# Configuration.
 # raw_path: duplicates_check_V2.py's raw listing of the same scan (section 1).
 # NA = skip the whole-volume comparison.
+# between_folders: the two folders of a `plan --between` run, written as in
+# the raw listing, e.g. c(r"(T:\A)", r"(T:\B)"). NULL = use raw_path as it is.
 
-##Volume A
-plan_path     <- r"(C:\path\to\storage_analysis\Volume_A\quarantine_dry\move_plan_YYYYMMDD_HHMMSS.csv)"
-raw_path      <- r"(C:\path\to\storage_analysis\Volume_A\duplicates_analysis\duplicates_volume_a_raw.csv)"
-output_folder <- r"(C:\path\to\storage_analysis\Volume_A\quarantine_dry)"
-
-##Volume B
-plan_path     <- r"(C:\path\to\storage_analysis\Volume_B\quarantine_dry\move_plan_YYYYMMDD_HHMMSS.csv)"
-raw_path      <- r"(C:\path\to\storage_analysis\Volume_B\duplicates_analysis\duplicates_volume_b_raw.csv)"
-output_folder <- r"(C:\path\to\storage_analysis\Volume_B\quarantine_dry)"
+plan_path       <- r"(C:\path\to\storage_analysis\Volume_A\quarantine_dry\move_plan_YYYYMMDD_HHMMSS.csv)"
+raw_path        <- r"(C:\path\to\storage_analysis\Volume_A\duplicates_analysis\duplicates_volume_a_raw.csv)"
+output_folder   <- r"(C:\path\to\storage_analysis\Volume_A\quarantine_dry)"
+between_folders <- NULL
 
 top_n         <- 15       # folders / groups shown in the "top" charts
 chunk_rows     <- 500000    # rows read at a time (memory vs. speed)
@@ -88,13 +88,22 @@ export_plot <- function(plot, name, width = 10, height = 6) {
   cat(sprintf("Saved: %s\n", path))
 }
 
-# Two bars (Files, Space), each split 100% by `fill_column`.
-share_bars <- function(data, fill_column, title, subtitle, caption) {
+# Two bars (Files, Space), each split 100% by `fill_column`. With `by` (a
+# column such as the --between folder), two bars per value of it:
+# "Files: A", "Files: B", "Space: A", "Space: B", each 100% of its own folder.
+share_bars <- function(data, fill_column, title, subtitle, caption, by = NULL) {
   long <- data %>%
     pivot_longer(c(files, gb), names_to = "metric", values_to = "value") %>%
-    mutate(metric = factor(recode(metric, files = "Files", gb = "Space"), levels = c("Space", "Files"))) %>%
-    group_by(metric) %>% mutate(share = value / sum(value)) %>% ungroup()
-  ggplot(long, aes(x = share, y = metric, fill = .data[[fill_column]])) +
+    mutate(metric = recode(metric, files = "Files", gb = "Space"))
+  if (is.null(by)) {
+    long <- long %>% mutate(bar = factor(metric, levels = c("Space", "Files")))
+  } else {
+    values <- unique(data[[by]])
+    bars   <- as.vector(t(outer(c("Files", "Space"), values, paste, sep = ": ")))
+    long   <- long %>% mutate(bar = factor(paste(metric, .data[[by]], sep = ": "), levels = rev(bars)))
+  }
+  long <- long %>% group_by(bar) %>% mutate(share = value / sum(value)) %>% ungroup()
+  ggplot(long, aes(x = share, y = bar, fill = .data[[fill_column]])) +
     geom_col(width = 0.55, colour = surface, linewidth = 0.6, position = position_stack(reverse = TRUE)) +
     geom_text(aes(label = ifelse(share >= 0.04, fmt_pct(share), "")), colour = ink, size = 3.6,
               position = position_stack(vjust = 0.5, reverse = TRUE)) +
@@ -118,6 +127,90 @@ settings   <- fromJSON(sub("\\.csv$", "_settings.json", plan_path))
 root       <- settings$root
 prefix_len <- nchar(root) + 2  # root + "\"
 
+# Folder as a lower-case prefix ending in "\" (so T:\A doesn't match T:\AB).
+folder_prefix <- function(folders) {
+  tolower(paste0(sub("[\\\\/]+$", "", gsub("/", "\\", folders, fixed = TRUE)), "\\"))
+}
+
+# Write the rows of `raw_path` under either folder to `out_path`. Everything is
+# read and written as text, so mtime, sizes and md5 stay exactly as
+# duplicates_check_V2.py wrote them and the file is still a valid raw listing.
+# Returns the files and GB per folder (side = its label).
+write_between_raw <- function(raw_path, folders, labels, out_path) {
+  header <- names(read_csv(raw_path, n_max = 0, col_types = cols(.default = col_character())))
+  if (!"path" %in% header) stop(sprintf("'%s' has no 'path' column; it must be a raw listing.", raw_path))
+  prefixes <- folder_prefix(folders)
+  counts   <- numeric(length(prefixes))
+  gbs      <- numeric(length(prefixes))
+  read_csv_chunked(
+    raw_path,
+    SideEffectChunkCallback$new(function(x, pos) {
+      paths <- tolower(x$path)
+      hits  <- sapply(prefixes, function(p) startsWith(paths, p))
+      hits  <- matrix(hits, nrow = nrow(x))
+      size  <- suppressWarnings(as.numeric(x$size_gb))
+      size[is.na(size)] <- 0
+      counts <<- counts + colSums(hits)
+      gbs    <<- gbs + colSums(hits * size)
+      keep  <- rowSums(hits) > 0
+      if (pos == 1 || any(keep)) write_csv(x[keep, ], out_path, append = pos > 1, na = "")
+    }),
+    chunk_size = chunk_rows, col_types = cols(.default = col_character()), na = character()
+  )
+  for (i in seq_along(folders)) cat(sprintf("  %s: %s files\n", folders[i], fmt_files(counts[i])))
+  if (any(counts == 0)) {
+    warning("A between folder matched no file in the raw listing: check its spelling ",
+            "(same drive letter or \\\\server\\share as in the listing).")
+  }
+  tibble(side = labels, files = counts, gb = gbs)
+}
+
+# A between folder as shown in the plots: relative to the root when under it.
+side_label <- function(folders) {
+  f <- sub("[\\\\/]+$", "", gsub("/", "\\", folders, fixed = TRUE))
+  r <- folder_prefix(root)
+  ifelse(startsWith(tolower(f), r), substring(f, nchar(r) + 1), f)
+}
+
+# Which between folder each path is in (NA: neither).
+plan_side <- function(paths) {
+  p   <- tolower(paths)
+  out <- rep(NA_character_, length(p))
+  for (i in seq_along(between_prefixes)) out[startsWith(p, between_prefixes[i])] <- between_labels[i]
+  out
+}
+
+# How the plan chose its keepers, from the settings (for captions).
+keeper_rule <- function() {
+  rule <- sprintf("--keeper %s", settings$keeper)
+  pr   <- unlist(settings$prefer_remove)
+  if (length(pr) == 0) return(sprintf("Keeper chosen by %s.", rule))
+  n <- settings$keeper_stats$groups_prefer_remove
+  sprintf("Keeper chosen outside --prefer-remove %s in %s group(s); otherwise by %s.",
+          paste(sprintf("'%s'", pr), collapse = ", "), if (is.null(n)) "?" else fmt_files(n), rule)
+}
+
+between_mode <- !is.null(between_folders)
+if (between_mode) {
+  if (length(between_folders) != 2 || anyNA(between_folders)) stop("between_folders must be two folders, or NULL.")
+  if (is.na(raw_path) || !file.exists(raw_path)) stop(sprintf("between_folders needs the raw listing, not found: %s", raw_path))
+  if (!is.null(settings$between) &&
+      !setequal(folder_prefix(settings$between), folder_prefix(between_folders))) {
+    warning(sprintf("The plan was made with --between '%s' '%s', not with between_folders.",
+                    settings$between[1], settings$between[2]))
+  }
+  between_raw_path <- file.path(output_folder, sub("(_raw)?\\.csv$", "_between_raw.csv", basename(raw_path)))
+  cat(sprintf("Writing the raw listing of the two between folders to: %s\n", between_raw_path))
+  between_prefixes <- folder_prefix(between_folders)
+  between_labels   <- side_label(between_folders)
+  between_totals   <- write_between_raw(raw_path, between_folders, between_labels, between_raw_path)
+  raw_path <- between_raw_path
+} else if (!is.null(settings$between)) {
+  cat(sprintf(paste0("Note: the plan was made with --between '%s' '%s'. Set between_folders to them to ",
+                     "compare the plan with those two folders instead of the whole volume.\n"),
+              settings$between[1], settings$between[2]))
+}
+
 # Folder of a path, relative to the root (file name dropped).
 rel_dir <- function(paths) {
   rel <- substring(paths, prefix_len)
@@ -133,6 +226,7 @@ reduce_chunk <- function(x, pos) {
     md5        = x$md5,
     size_bytes = x$size_bytes,
     folder     = top_folder(rel_dir(x$original_path)),
+    side       = if (between_mode) plan_side(x$original_path) else NA_character_,
     keeper_path = ifelse(x$action == "KEEP", x$original_path, NA_character_)  # one per group
   )
 }
@@ -161,8 +255,8 @@ by_action <- plan %>%
 print(by_action)
 print(plan %>% filter(action == "SKIP") %>% count(reason, sort = TRUE, name = "files"))
 
-share_levels <- c("Moved to duplicates", "Stays: keeper (one per group)",
-                  "Stays: skipped duplicate", "Stays: unique file (no duplicate)")
+share_levels <- c("Moved to duplicates", "Stays: keeper (one per group)", "Stays: skipped duplicate",
+                  if (between_mode) "Stays: no copy in the other folder" else "Stays: unique file (no duplicate)")
 share <- by_action %>%
   mutate(category = recode(action, MOVE = share_levels[1], KEEP = share_levels[2], SKIP = share_levels[3])) %>%
   select(category, files, gb)
@@ -178,23 +272,55 @@ if (!is.na(raw_path) && file.exists(raw_path)) {
   share <- bind_rows(share, tibble(
     category = share_levels[4], files = volume$files - nrow(plan), gb = volume$gb - sum(by_action$gb)
   ))
-  base_label <- "of the volume"
+  base_label <- if (between_mode) "of the two between folders" else "of the volume"
 } else {
   cat(sprintf("Raw listing not found (%s) - showing the plan's files only.\n", raw_path))
 }
 share <- share %>% mutate(category = factor(category, levels = share_levels[share_levels %in% category]))
 print(share)
 
-p_share <- share_bars(
-  share, "category",
-  title    = "What the plan moves: share of files vs share of space",
-  subtitle = sprintf("Moved: %s files (%s %s) = %s (%s %s)",
-                     fmt_files(moved_files), fmt_pct(moved_files / sum(share$files)), base_label,
-                     fmt_size(moved_gb), fmt_pct(moved_gb / sum(share$gb)), base_label),
-  caption  = basename(plan_path)
-)
+share_subtitle <- sprintf("Moved: %s files (%s %s) = %s (%s %s)",
+                          fmt_files(moved_files), fmt_pct(moved_files / sum(share$files)), base_label,
+                          fmt_size(moved_gb), fmt_pct(moved_gb / sum(share$gb)), base_label)
+share_caption <- paste(c(strwrap(keeper_rule(), 140), basename(plan_path)), collapse = "\n")
+
+if (between_mode) {
+  # Per --between folder: where the moves come from and where the keepers stay,
+  # each bar 100% of that folder's files (from the two-folder raw listing).
+  plan_by_side <- plan %>%
+    group_by(side, action) %>%
+    summarise(files = n(), gb = sum(size_bytes) / 2^30, .groups = "drop")
+  share_side <- plan_by_side %>%
+    mutate(category = recode(action, MOVE = share_levels[1], KEEP = share_levels[2], SKIP = share_levels[3])) %>%
+    select(side, category, files, gb) %>%
+    bind_rows(
+      between_totals %>%
+        left_join(plan_by_side %>% group_by(side) %>% summarise(pf = sum(files), pg = sum(gb)), by = "side") %>%
+        transmute(side, category = share_levels[4], files = files - coalesce(pf, 0), gb = gb - coalesce(pg, 0))
+    ) %>%
+    complete(side = between_labels, category = share_levels, fill = list(files = 0, gb = 0)) %>%
+    group_by(category) %>% filter(category %in% share_levels[1:2] | sum(files) > 0) %>% ungroup() %>%
+    mutate(side = factor(side, levels = between_labels),
+           category = factor(category, levels = share_levels[share_levels %in% category])) %>%
+    arrange(side, category)
+  print(share_side, n = Inf)
+  moved_by_side <- share_side %>% filter(category == share_levels[1])
+  share_subtitle <- paste0(share_subtitle, "\n", paste(
+    sprintf("%s: %s moved (%s), %s keepers", moved_by_side$side, fmt_files(moved_by_side$files),
+            fmt_size(moved_by_side$gb), fmt_files(share_side$files[share_side$category == share_levels[2]])),
+    collapse = "  |  "))
+  p_share <- share_bars(share_side, "category", by = "side",
+                        title = "What the plan moves, per --between folder: share of files vs share of space",
+                        subtitle = share_subtitle, caption = share_caption)
+  share_height <- 5.5
+} else {
+  p_share <- share_bars(share, "category",
+                        title = "What the plan moves: share of files vs share of space",
+                        subtitle = share_subtitle, caption = share_caption)
+  share_height <- 4
+}
 print(p_share)
-export_plot(p_share, "quarantine_volume_share", height = 4)
+export_plot(p_share, "quarantine_volume_share", height = share_height)
 
 # ---- 2. Size of the files to move -----------------------------------------------
 

@@ -13,7 +13,7 @@
 # (export_plot / write_csv) exports it into output_folder - run it, or skip
 # it. In RStudio: Ctrl+Alt+T runs the current section.
 #
-# Memory: on a large volume these files have one row per moved file (Volume B: ~5M),
+# Memory: on a large volume these files have one row per moved file (e.g. ~5M),
 # so they're read in chunks and each chunk is reduced to a few small columns
 # (paths become their top folder; only problem rows keep their full path).
 #
@@ -30,21 +30,13 @@ library(forcats)
 library(patchwork)
 library(jsonlite)
 
-# Configuration. The block for the volume you want goes last (later
-# assignments win). plan_path: the plan that was EXECUTED (placeholders
-# below - point them at your executed plan). reports_folder: where execute
-# wrote its journal and reports - its --output, which defaults to the
-# plan's folder.
+# Configuration. plan_path: the plan that was EXECUTED (placeholder below -
+# point it at your executed plan). reports_folder: where execute wrote its
+# journal and reports - its --output, which defaults to the plan's folder.
 
-##Volume A
 plan_path      <- r"(C:\path\to\storage_analysis\Volume_A\quarantine_dry\move_plan_YYYYMMDD_HHMMSS.csv)"
 reports_folder <- dirname(plan_path)
 output_folder  <- r"(C:\path\to\storage_analysis\Volume_A\quarantine_dry)"
-
-##Volume B
-plan_path      <- r"(C:\path\to\storage_analysis\Volume_B\quarantine_dry\move_plan_YYYYMMDD_HHMMSS.csv)"
-reports_folder <- dirname(plan_path)
-output_folder  <- r"(C:\path\to\storage_analysis\Volume_B\quarantine_dry)"
 
 top_n      <- 15        # folders / problem types shown in the "top" charts
 chunk_rows <- 500000    # rows read at a time (memory vs. speed)

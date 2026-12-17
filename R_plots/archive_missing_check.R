@@ -57,8 +57,7 @@ library(jsonlite)
 library(reactable)
 library(htmlwidgets)
 
-# Configuration. Same pattern as the other R scripts: the block for the
-# volume you want goes last (later assignments win).
+# Configuration.
 #
 # REQUIRED
 #   plan_path      One or more archive plans. A wildcard (archive_plan_*.csv)
@@ -92,7 +91,6 @@ library(htmlwidgets)
 #                  "NOTE: listing not found"). Without a listing, the other
 #                  copies of each content aren't known.
 
-##Volume A
 plan_path          <- r"(C:\path\to\storage_analysis\Volume_A\archive_dry\archive_plan_*.csv)"  # REQUIRED
 tape_index         <- NA                                                                       # REQUIRED (NA = <root>\_archived_to_tape.csv)
 output_folder      <- r"(C:\path\to\storage_analysis\Volume_A\archive_dry)"                    # REQUIRED

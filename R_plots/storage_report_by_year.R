@@ -24,9 +24,10 @@ library(ggtext)
 library(readxl)
 
 # ---- Configuration -----------------------------------------------------
-# One folder per source, plus just the filename within it
+# One folder per source, plus just the filename within it. These point at ONE
+# storage; the cross-storage section at the end has its own two-storage
+# configuration.
 
-##Volume A
 duplicates_folder  <- r"(C:\path\to\storage_analysis\Volume_A\duplicates_analysis)"
 elimination_folder <- r"(C:\path\to\storage_analysis\Volume_A\elimination_results)"
 output_folder       <- r"(C:\path\to\storage_analysis\Volume_A)"
@@ -35,17 +36,6 @@ duplicates_raw_file  <- "duplicates_volume_a_raw.csv"
 elimination_raw_file <- "elimination_candidates_volume_a_raw.csv"  # fallback if duplicates_raw_file isn't available yet
 zip_file             <- "elimination_candidates_volume_a_zip_files.csv"
 unmixed_file         <- "elimination_candidates_volume_a_unmixed_files.csv"
-
-##Volume B
-duplicates_folder  <- r"(C:\path\to\storage_analysis\Volume_B\duplicates_analysis)"
-elimination_folder <- r"(C:\path\to\storage_analysis\Volume_B\elimination_results)"
-output_folder       <- r"(C:\path\to\storage_analysis\Volume_B)"
-
-duplicates_raw_file  <- "duplicates_volume_b_raw.csv"
-elimination_raw_file <- "elimination_candidates_volume_b_raw.csv"  # fallback if duplicates_raw_file isn't available yet
-zip_file             <- "elimination_candidates_volume_b_zip_files.csv"
-unmixed_file         <- "elimination_candidates_volume_b_unmixed_files.csv"
-
 
 cutoff_year <- 2016   # years strictly before this become one "old data" bar
 
@@ -574,7 +564,7 @@ ggsave(output_cumulative_png, p_cumulative, width = 12, height = 7, dpi = 150)
 
 # ---- Per-workstation: root folders ------------------------------------------
 
-scan_root      <- NULL          # e.g. r"(\\server\share\Volume_B)"; NULL = derive automatically
+scan_root      <- NULL          # e.g. r"(\\server\share\Volume_A)"; NULL = derive automatically
 excluded_roots <- character(0)  # root folders to leave out entirely (case-insensitive), e.g. c("backup")
 
 norm_paths <- gsub("\\\\", "/", files$path)
@@ -857,6 +847,10 @@ ggsave(output_cumulative_root_png, p_cumulative_root,
 
 # ---- Cross-storage: configuration -------------------------------------------
 
+# Two storages on purpose (unlike the single-storage configuration at the
+# top): this section compares storage_a with storage_b, so both are needed.
+# label: the name shown in the tables and figure; raw: that storage's
+# duplicates_check_V2.py "..._raw.csv".
 cross_root <- r"(C:\path\to\storage_analysis)"
 storage_a <- list(label = "Volume A", raw = file.path(cross_root, "Volume_A", "duplicates_analysis", "duplicates_volume_a_raw.csv"))
 storage_b <- list(label = "Volume B",  raw = file.path(cross_root, "Volume_B", "duplicates_analysis", "duplicates_volume_b_raw.csv"))

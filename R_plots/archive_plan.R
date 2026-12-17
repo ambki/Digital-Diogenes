@@ -38,20 +38,13 @@ library(jsonlite)
 library(reactable)
 library(htmlwidgets)
 
-# Configuration. Same pattern as the other R scripts: the block for the
-# volume you want goes last (later assignments win).
+# Configuration.
 # raw_path: the listing the plan was made from. NA = the raw_csv recorded in
 # the plan's settings (set it only if that file has moved since).
 
-##Volume A
 plan_path     <- r"(C:\path\to\storage_analysis\Volume_A\archive_dry\archive_plan_*.csv)"
 raw_path      <- NA
 output_folder <- r"(C:\path\to\storage_analysis\Volume_A\archive_dry)"
-
-##Volume B
-plan_path     <- r"(C:\path\to\storage_analysis\Volume_B\archive_dry\archive_plan_*.csv)"
-raw_path      <- NA
-output_folder <- r"(C:\path\to\storage_analysis\Volume_B\archive_dry)"
 
 # plan_path may use a wildcard (archive_plan_*.csv): the plan in that folder
 # is found by its name (archive_plan_<date>_<time>.csv, so the journal and

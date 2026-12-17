@@ -34,21 +34,13 @@ library(jsonlite)
 library(reactable)
 library(htmlwidgets)
 
-# Configuration. The block for the volume you want goes last (later
-# assignments win). plan_path: the plan that was EXECUTED (placeholders
-# below - point them at your executed plan). reports_folder: where execute
-# wrote its journal and reports - its --output, which defaults to the
-# plan's folder.
+# Configuration. plan_path: the plan that was EXECUTED (placeholder below -
+# point it at your executed plan). reports_folder: where execute wrote its
+# journal and reports - its --output, which defaults to the plan's folder.
 
-##Volume A
 plan_path      <- r"(C:\path\to\storage_analysis\Volume_A\archive_dry\archive_plan_*.csv)"
 reports_folder <- dirname(plan_path)
 output_folder  <- r"(C:\path\to\storage_analysis\Volume_A\archive_dry)"
-
-##Volume B
-plan_path      <- r"(C:\path\to\storage_analysis\Volume_B\archive_dry\archive_plan_*.csv)"
-reports_folder <- dirname(plan_path)
-output_folder  <- r"(C:\path\to\storage_analysis\Volume_B\archive_dry)"
 
 # plan_path may use a wildcard (archive_plan_*.csv): the plan in that folder
 # is found by its name (archive_plan_<date>_<time>.csv, so the journal and
@@ -665,7 +657,7 @@ get_plan <- function() cached("plan", function() {
 # The plan's raw listing (the storage as scanned before the archive). Its path
 # comes from the plan's settings, as it was on the machine that made the
 # plan - set listing_path by hand if the file has moved since.
-listing_path <- settings$raw_csv   # e.g. r"(C:\path\to\duplicates_volume_b_raw.csv)"
+listing_path <- settings$raw_csv   # e.g. r"(C:\path\to\duplicates_volume_a_raw.csv)"
 
 # Files and total size of a raw listing; NULL (with the reason printed) if it
 # can't be read - the rows using it are then left out of the table.
